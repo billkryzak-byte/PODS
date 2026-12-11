@@ -51,7 +51,10 @@ object is confirmed, steers the Dwarf to keep it centred, records it, then
 returns to the watch spot and re-arms.
 
 - **ARM WATCH / DISARM** starts and stops it. **CALIBRATE** measures how the image moves when the mount moves; run it with clouds or a landmark in view before relying on tracking.
-- Detects bright points, coloured navigation lights and dark silhouettes (jets against daytime sky). Stars are rejected: a track whose target never moves is ended as "stationary (star)".
+- Detects bright points, coloured navigation lights and dark silhouettes (jets against daytime sky). Stars are rejected: a track whose target is never seen moving is ended as "stationary (star)".
+- A target that flies in and then hovers stays tracked.
+- When the target passes behind clutter such as tree branches, SKY TRACK stops accepting measurements and coasts on the predicted path for up to 4 s, then picks the target up again if it reappears.
+- It will not lock onto a cloud: before locking, it checks whether the sky texture around the candidate moves with it. Once locked, a track can still drift onto a cloud.
 - A picture-in-picture crop of the tracked object is shown bottom-right in the TELE view.
 - Moving the mount by hand while armed pauses SKY TRACK; it re-arms about 1.5 s after the slew stops, with the new position as the watch spot.
 - Each track is saved to `app/TrackRuns/run_<date>_<time>/` as an MP4 plus a CSV of measurements.
@@ -84,11 +87,6 @@ app/engine/             GUI-free modules: Dwarf protocol, network discovery,
 app/tests/              unit tests and offline evaluation scripts
 assets/                 logo and icon
 ```
-
-`app/engine/sky_tracker_next.py` is a candidate version of the tracker
-(holds tracks through trees and hovering, and refuses to lock onto clouds). It
-is tested offline but **PODS does not load it**; the live tracker is
-`app/engine/sky_tracker.py`.
 
 ## Tests
 

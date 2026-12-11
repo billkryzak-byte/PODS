@@ -142,6 +142,35 @@ class TrackerConfig:
     slow_confirm_dps: float = 0.05     # 8-frame rate below this needs the long check
     slow_confirm_s: float = 2.0        # ...seconds of history before it may confirm
     stationary_window_s: float = 6.0   # in TRACK: fit window for the stationary test
+    moved_dps: float = 0.05            # a track seen moving faster than this for
+    moved_s: float = 1.0               # ...this long is a mover: it is never ended as
+                                       # "stationary", so fly-then-hover stays tracked
+    # ── Clutter / consistency (trees, clouds; 9 Dec 2026: a jet went behind a
+    # tree and the track walked onto branches, jumping 36 px when its normal
+    # corrections were ~2 px) ──
+    adapt_after: int = 10              # accepted measurements before the gate adapts
+    adapt_k: float = 4.0               # accept within k x median recent correction...
+    adapt_min_px: float = 10.0         # ...+ this (and never tighter than this)
+    clutter_n: int = 5                 # this many detections in the search box = cluttered
+    consist_n: int = 3                 # consistency tests only apply with this many
+                                       # candidates (clean sky: accept as before)
+    clutter_k: float = 2.5             # ...then the stricter k
+    area_ratio_max: float = 4.0        # candidate area vs the target's recent median
+    polarity_px: float = 15.0          # dark<->bright switch only this close to prediction
+    occlusion_coast_s: float = 4.0     # coast this long through clutter before giving up
+    # ── Background co-motion veto at lock (clouds). A candidate whose
+    # surrounding texture moves with it is part of the background. ──
+    bg_veto: bool = True
+    bg_buffer_s: float = 3.0           # half-scale grey frames kept in WATCH
+    bg_min_texture: float = 3.0        # high-pass RMS needed (clear sky stays out)
+    bg_min_resp: float = 0.25          # phase-correlation peak needed
+    bg_rel_px: float = 4.0             # background within this of the candidate...
+    bg_rel_frac: float = 0.6           # ...or this fraction of its travel = co-moving
+    bg_min_span_s: float = 1.0         # textured background: need this much history to lock
+    bg_track_span_s: float = 1.5       # in TRACK (slow tracks only): compare frames this far apart
+    bg_track_hits: int = 0             # consecutive co-moving checks to end the track;
+                                       # 0 = off. On, it ended 7 of 9 replayed jets
+                                       # (their own contrail moves with them, 9 Dec 2026)
     star_memory_s: float = 300.0       # remember where stationary tracks ended; a slow
                                        # (< slow_confirm_dps) candidate there is the
                                        # same star again and is not re-locked. Fast
@@ -440,6 +469,37 @@ def _dark_blobs(img, b, g, r, kernel, k, lw, cfg, scale, x0, y0, W, H, roi) -> l
 # Watch-mode association (mount stationary)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def background_comotion(ga, xa, ya, gb, xb, yb, vdir=None, half=96, core=12, band=14):
+    """Motion of the background relative to a candidate between two half-scale
+    grey frames (coordinates in full-resolution px). The candidate (a soft core)
+    and a strip along its direction of travel (a contrail) are masked out.
+    Returns (relative shift in full-res px, peak response, texture) or None."""
+    s = 0.5
+    h = int(half * s)
+    def patch(g, x, y):
+        H, W = g.shape[:2]
+        x0, y0 = int(round(x * s)) - h, int(round(y * s)) - h
+        if x0 < 0 or y0 < 0 or x0 + 2 * h > W or y0 + 2 * h > H:
+            return None
+        p = g[y0:y0 + 2 * h, x0:x0 + 2 * h]
+        return p - cv2.GaussianBlur(p, (0, 0), 6)
+    pa, pb = patch(ga, xa, ya), patch(gb, xb, yb)
+    if pa is None or pb is None:
+        return None
+    n = pa.shape[0]
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32) - (n - 1) / 2
+    m = 1 - np.exp(-(xx ** 2 + yy ** 2) / (2 * (core * s) ** 2))
+    if vdir is not None:
+        ux, uy = vdir
+        m *= 1 - np.exp(-((-uy * xx + ux * yy) ** 2) / (2 * (band * s) ** 2))
+    m = m.astype(np.float32)
+    hw = cv2.createHanningWindow((n, n), cv2.CV_32F)
+    w = hw * m
+    tex = float(math.sqrt(float(np.sum((pa * w) ** 2)) / max(float(np.sum(w ** 2)), 1e-6)))
+    (dx, dy), resp = cv2.phaseCorrelate(pa * m, pb * m, hw)
+    return math.hypot(dx, dy) / s, float(resp), tex
+
+
 @dataclass
 class Tentative:
     tid: int
@@ -733,6 +793,19 @@ class SkyTrackEngine:
         self._qual: deque = deque()     # (t, measured) over quality_window_s
         self._meas: deque = deque()     # (t, zx, zy) mount-space hits, stationary test
         self._stars: list = []          # (t, zx, zy) where stationary tracks ended
+        self._innov: deque = deque(maxlen=30)   # px distance of accepted measurements
+        self._areas: deque = deque(maxlen=30)
+        self._dark: deque = deque(maxlen=30)
+        self._fast_t0: Optional[float] = None
+        self._moved = False
+        self._clutter_t = -1e9
+        self.occluded = False
+        self.rej = {}
+        self._gbuf: deque = deque()     # (t, half-scale grey) in WATCH
+        self._tbuf: deque = deque()     # (t, grey, x, y) in TRACK (slow tracks)
+        self._bg_check_t = -1e9
+        self._bg_hits = 0
+        self.bg_vetoes = 0
         self.end_reason = ""
         self._ix = self._iy = 0.0
         self._i_t = 0.0
@@ -798,6 +871,12 @@ class SkyTrackEngine:
 
     # ── WATCH ──
     def _watch(self, frame, t, W, H) -> FrameResult:
+        if self.cfg.bg_veto:
+            g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            g = cv2.resize(g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA).astype(np.float32)
+            self._gbuf.append((t, g))
+            while self._gbuf and t - self._gbuf[0][0] > self.cfg.bg_buffer_s:
+                self._gbuf.popleft()
         blobs = detect_white_blobs(frame, self.cfg)
         dpp = self.deg_per_px(W)
         conf = self.assoc.update(blobs, t, dpp, self._frame_dt, W, H)
@@ -824,6 +903,14 @@ class SkyTrackEngine:
         if math.hypot(vx, vy) < cfg.slow_confirm_dps and self._near_star(t, pts[-1]):
             self.assoc.tents = [tn for tn in self.assoc.tents if tn is not conf]
             return res
+        if cfg.bg_veto:
+            v = self._moves_with_background(conf)
+            if v == "defer":
+                return res          # textured sky: keep watching it until 1 s of history
+            if v:
+                self.bg_vetoes += 1
+                self.assoc.tents = [tn for tn in self.assoc.tents if tn is not conf]
+                return res
         meas_sd = self.cfg.kf_meas_px * dpp
         self.kf = KalmanCV(pts[-1, 0], pts[-1, 1], vx, vy, ts[-1],
                            pos_var=meas_sd ** 2, vel_var=(0.05) ** 2,
@@ -837,6 +924,13 @@ class SkyTrackEngine:
         self._lock_t = t
         self._qual = deque()
         self._meas = deque((float(te), float(p[0]), float(p[1])) for te, p in zip(ts, pts))
+        self._innov.clear(); self._areas.clear(); self._dark.clear()
+        self._fast_t0 = None
+        self._moved = False
+        self._clutter_t = -1e9
+        self.occluded = False
+        self.rej = {}
+        self._tbuf = deque(); self._bg_check_t = -1e9; self._bg_hits = 0
         self.end_reason = ""
         res.state = TRACK
         res.event = "lock"
@@ -870,6 +964,25 @@ class SkyTrackEngine:
                        max_area=max(cfg.max_area, cfg.track_max_area),
                        )
         blobs = detect_white_blobs(frame, tcfg, roi=roi)
+        strong = [bl for bl in blobs if bl.snr >= cfg.track_min_snr
+                  and math.hypot(bl.x - pred_px[0], bl.y - pred_px[1]) <= r]
+        cluttered = len(strong) >= cfg.clutter_n
+        if cluttered:
+            self._clutter_t = t
+        # Adaptive jump limit: once established, a measurement may only lie as
+        # far from the prediction as the track's own recent corrections
+        # justify (tighter in clutter), growing while coasting.
+        crowded = len(strong) >= cfg.consist_n
+        lim = None
+        if crowded and len(self._innov) >= cfg.adapt_after:
+            med = float(np.median(self._innov))
+            k = cfg.clutter_k if cluttered else cfg.adapt_k
+            lim = max(cfg.adapt_min_px, k * med + cfg.adapt_min_px) * (1.0 + 2.0 * coast / max(cfg.coast_s, 1e-3))
+        med_area = float(np.median(self._areas)) if crowded and len(self._areas) >= cfg.adapt_after else None
+        dark_maj = None
+        if crowded and len(self._dark) >= cfg.adapt_after:
+            fd = sum(self._dark) / len(self._dark)
+            dark_maj = True if fd >= 0.8 else False if fd <= 0.2 else None
         best = None
         for bl in blobs:
             # Live test 8 Dec 2026: with a wide gate and no strength/consistency
@@ -884,17 +997,49 @@ class SkyTrackEngine:
             if (d > cfg.gate_floor_frac * W and
                     kf.mahalanobis(float(zc[0]), float(zc[1])) > cfg.gate_sigma):
                 continue
+            if lim is not None and d > lim:
+                self.rej['jump'] = self.rej.get('jump', 0) + 1
+                continue
+            if med_area is not None and (bl.area > cfg.area_ratio_max * med_area + 6
+                                         or bl.area * cfg.area_ratio_max + 6 < med_area):
+                self.rej['area'] = self.rej.get('area', 0) + 1
+                continue
+            if dark_maj is not None and bl.dark != dark_maj and d > cfg.polarity_px:
+                self.rej['polarity'] = self.rej.get('polarity', 0) + 1
+                continue
             score = bl.snr / (1.0 + d / (0.35 * r))
             if best is None or score > best[0]:
-                best = (score, bl)
+                best = (score, bl, d)
         res = FrameResult(self.state, t, blobs, pred_px=tuple(pred_px), search_roi=roi,
                           track_id=self._track_n)
+        bgfeat = False
+        if cfg.bg_veto and cfg.bg_track_hits > 0 and not self._moved:
+            g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            g = cv2.resize(g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA).astype(np.float32)
+            if best is not None:
+                self._tbuf.append((t, g, best[1].x, best[1].y))
+            while self._tbuf and t - self._tbuf[0][0] > cfg.bg_track_span_s + 0.5:
+                self._tbuf.popleft()
+            if (best is not None and t - self._bg_check_t >= 0.5 and self._tbuf
+                    and t - self._tbuf[0][0] >= cfg.bg_track_span_s):
+                self._bg_check_t = t
+                ta, ga, xa, ya = self._tbuf[0]
+                xb, yb = best[1].x, best[1].y
+                L = math.hypot(xb - xa, yb - ya)
+                r_ = background_comotion(ga, xa, ya, g, xb, yb,
+                                         ((xb - xa) / L, (yb - ya) / L) if L > 3 else None)
+                hit = (r_ is not None and r_[2] >= cfg.bg_min_texture and r_[1] >= cfg.bg_min_resp
+                       and r_[0] <= max(cfg.bg_rel_px, cfg.bg_rel_frac * L))
+                self._bg_hits = self._bg_hits + 1 if hit else 0
+                bgfeat = self._bg_hits >= cfg.bg_track_hits
         # Track quality: fraction of recent frames with a measurement.
         self._qual.append((t, best is not None))
         while self._qual and t - self._qual[0][0] > cfg.quality_window_s:
             self._qual.popleft()
         weak = False
-        if t - self._lock_t > cfg.quality_window_s and self._qual:
+        recent_clutter = t - self._clutter_t <= cfg.quality_window_s
+        self.occluded = recent_clutter and best is None
+        if t - self._lock_t > cfg.quality_window_s and self._qual and not recent_clutter:
             frac = sum(1 for _, m in self._qual if m) / len(self._qual)
             weak = frac < cfg.min_measured_frac
         far = False
@@ -910,8 +1055,17 @@ class SkyTrackEngine:
             self._meas.append((t_eff, float(zb[0]), float(zb[1])))
         while self._meas and t_eff - self._meas[0][0] > cfg.stationary_window_s:
             self._meas.popleft()
+        spd = float(math.hypot(kf.x[2], kf.x[3])) * self.sky_deg_per_joy_deg()
+        if spd > cfg.moved_dps:
+            if self._fast_t0 is None:
+                self._fast_t0 = t
+            elif t - self._fast_t0 >= cfg.moved_s:
+                self._moved = True
+        else:
+            self._fast_t0 = None
         still = False
-        if (cfg.stationary_rate_dps > 0 and t - self._lock_t >= cfg.stationary_window_s
+        if (cfg.stationary_rate_dps > 0 and not self._moved
+                and t - self._lock_t >= cfg.stationary_window_s
                 and len(self._meas) >= 10
                 and self._meas[-1][0] - self._meas[0][0] >= 0.6 * cfg.stationary_window_s):
             mt = np.array([q[0] for q in self._meas])
@@ -919,9 +1073,10 @@ class SkyTrackEngine:
             vx = float(np.polyfit(mt, [q[1] for q in self._meas], 1)[0])
             vy = float(np.polyfit(mt, [q[2] for q in self._meas], 1)[0])
             still = math.hypot(vx, vy) < cfg.stationary_rate_dps
-        if weak or far or still:
+        if weak or far or still or bgfeat:
             self.end_reason = ("travel limit" if far else
-                               "stationary (star)" if still else "weak track")
+                               "stationary (star)" if still else
+                               "moves with background (cloud)" if bgfeat else "weak track")
             if still and not far:
                 self._stars.append((t, float(kf.x[0]), float(kf.x[1])))
             self.state = LOST
@@ -934,6 +1089,9 @@ class SkyTrackEngine:
             bl = best[1]
             z = m_eff + A @ (np.array([bl.x, bl.y]) - c)
             kf.update(float(z[0]), float(z[1]))
+            self._innov.append(best[2])
+            self._areas.append(bl.area)
+            self._dark.append(bl.dark)
             self._last_meas_t = t
             self._frames_tracked += 1
             self._snr = bl.snr
@@ -942,8 +1100,9 @@ class SkyTrackEngine:
             res.measured = True
             res.snr = bl.snr
         else:
-            if coast > cfg.coast_s:
-                self.end_reason = "target lost"
+            limit = cfg.occlusion_coast_s if recent_clutter else cfg.coast_s
+            if coast > limit:
+                self.end_reason = "occluded" if recent_clutter else "target lost"
                 self.state = LOST
                 res.state = LOST
                 res.event = "lost"
@@ -960,6 +1119,37 @@ class SkyTrackEngine:
         mx, my = self.integ.pos(now - cfg.mount_lag_s)
         res.err_deg = float(math.hypot(tx - mx, ty - my))
         return res
+
+    def _moves_with_background(self, conf) -> bool:
+        """True if the textured background around the candidate moved with it
+        over its history (a cloud or scenery feature, not an object)."""
+        cfg = self.cfg
+        if len(self._gbuf) < 2:
+            return False
+        tb, xb, yb, _ = conf.hist[-1]
+        gb = self._gbuf[-1][1]
+        if tb - conf.hist[0][0] < cfg.bg_min_span_s:
+            r0 = background_comotion(gb, xb, yb, gb, xb, yb)
+            if r0 is not None and r0[2] >= cfg.bg_min_texture:
+                return "defer"
+            return False
+        ga = None
+        for th, xh, yh, _ in conf.hist:          # oldest buffered history point
+            if th >= self._gbuf[0][0]:
+                ta, xa, ya = th, xh, yh
+                ga = min(self._gbuf, key=lambda q: abs(q[0] - th))[1]
+                break
+        if ga is None or tb - ta < 0.2:
+            return False
+        L = math.hypot(xb - xa, yb - ya)
+        vdir = ((xb - xa) / L, (yb - ya) / L) if L > 3 else None
+        r = background_comotion(ga, xa, ya, gb, xb, yb, vdir)
+        if r is None:
+            return False
+        rel, resp, tex = r
+        self.bg_last = (round(rel, 1), round(resp, 2), round(tex, 1), round(L, 1))
+        return (tex >= cfg.bg_min_texture and resp >= cfg.bg_min_resp
+                and rel <= max(cfg.bg_rel_px, cfg.bg_rel_frac * L))
 
     def _near_star(self, t: float, p) -> bool:
         cfg = self.cfg
