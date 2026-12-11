@@ -1,0 +1,45 @@
+.venv/
+__pycache__/
+*.pyc
+
+# runtime data — not source
+app/logs/
+app/AutoCollect/
+app/skydb/thumbs/
+app/skydb_local/
+app/run_browser_cache.json
+app/exports/
+app/ip_history.json
+app/config.json
+install_state.json
+logs/install_log.txt
+
+# built distribution packages — regenerate with package_release.py,
+# don't churn git history with binary release zips
+dist/
+
+# third-party reference material (stevejcl/dwarf_python_api) — protocol
+# research only, not a PODS dependency, never shipped
+dwarf_python_api/
+
+# large trained model artifacts (ship separately, don't churn git history)
+app/skydb/models/*.pkl
+
+# uap_tracker/ — separate standalone tool, own runtime data (install_state.json,
+# dist/, .venv/, __pycache__/ already covered by the bare patterns above)
+uap_tracker/recordings/
+uap_tracker/downloads/
+uap_tracker/ip_history.json
+uap_tracker/logs/install_log.txt
+
+# captures and downloads (tens of GB) — never source
+app/TrackRuns/
+app/DownloadAnalyze/
+*.mp4
+*.avi
+*.mkv
+
+# local code backups (git history replaces them) and the runtime label DB
+app/_backup_*/
+app/skydb/sky_objects.sqlite3
+logs/

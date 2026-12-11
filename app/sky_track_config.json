@@ -1,0 +1,58 @@
+{
+  "analysis_max_width": 1920,
+  "tophat_px": 15,
+  "k_sigma": 6.0,
+  "min_contrast": 6.0,
+  "local_rms_px": 41,
+  "local_weight": 0.8,
+  "min_area": 1,
+  "max_area": 150,
+  "white_only": false,
+  "max_saturation": 0.45,
+  "edge_margin_px": 6,
+  "max_blobs": 40,
+  "assoc_gate_px": 12.0,
+  "acquire_max_rate_dps": 2.0,
+  "confirm_hits": 5,
+  "confirm_window": 8,
+  "min_move_px": 4.0,
+  "min_rate_dps": 0.01,
+  "max_obj_rate_dps": 6.0,
+  "max_tentative_misses": 4,
+  "search_radius_px": 60.0,
+  "coast_s": 1.5,
+  "kf_accel_dps2": 0.15,
+  "kf_meas_px": 1.5,
+  "rate_per_vector": 30.0,
+  "kp": 1.0,
+  "kff": 1.0,
+  "max_slew_dps": 6.0,
+  "max_accel_dps2": 3.0,
+  "min_vector": 0.005,
+  "deadband_deg": 0.004,
+  "resend_angle_deg": 2.0,
+  "resend_vector_frac": 0.08,
+  "latency_s": 0.4422704500029795,
+  "mount_lag_s": 0.25,
+  "ki": 0.1,
+  "integral_limit_dps": 0.5,
+  "ref_width": 1920,
+  "hfov_deg": 2.93,
+  "S": [
+    [
+      -524.300269462637,
+      0.1457423960468418
+    ],
+    [
+      -0.3498204038137942,
+      546.6664736978894
+    ]
+  ],
+  "calib_alt_deg": null,
+  "calibrated": true,
+  "low_speed_ratio": {
+    "0.005": 1.115426348654129,
+    "0.01": 1.0465385299459966,
+    "0.02": 0.92956564986703
+  }
+}

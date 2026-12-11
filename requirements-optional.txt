@@ -1,0 +1,7 @@
+hdbscan>=0.8.33
+# sky_label.py's preferred triage backend: XGBoost's Windows pip wheel ships
+# with CUDA, so it trains on the GPU via device="cuda" (LightGBM needs a
+# source build for that). The import is guarded and falls back to
+# LightGBM/sklearn, so a failure here is genuinely non-fatal — but without
+# it installed the GPU path silently never activates.
+xgboost>=2.0
