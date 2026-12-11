@@ -143,9 +143,34 @@ class PodsMainApp(do.CombinedApp):
         TELE and WIDE — a known, consistent color temperature beats each
         lens landing on its own auto-WB guess."""
         super()._on_cameras_open()
+        # Video technique first, then WB: the Dwarf keeps WB per technique and
+        # a recording start switches photo -> video (see dwarf_protocol).
+        self.root.after(3000, self._pm_video_tech)
         self.root.after(5000, self._pm_force_white_balance)
         self.root.after(6500, self._pm_apply_filter)
         self.root.after(7000, self._pm_apply_image)
+
+    def _log_ui(self, msg, tag=None):
+        """Also keep every Dwarf log line in app/logs/pods_<start>.log, with a
+        timestamp, so what the Dwarf was sent and what it answered can be read
+        after the fact (11 Dec 2026: a white-balance change at record start
+        left no record anywhere)."""
+        super()._log_ui(msg, tag)
+        try:
+            f = getattr(self, "_pm_logf", None)
+            if f is None:
+                d = APP_DIR / "logs"
+                d.mkdir(exist_ok=True)
+                f = self._pm_logf = open(d / f"pods_{datetime.now():%Y%m%d-%H%M%S}.log",
+                                         "a", encoding="utf-8", buffering=1)
+            f.write(f"{datetime.now():%H:%M:%S.%f}"[:-3] + " " + str(msg) + "\n")
+        except Exception:
+            pass
+
+    def _pm_video_tech(self) -> None:
+        if self.client and self.client.connected:
+            self._send(dcnt.cmd_switch_shooting_tech(dcnt.SHOOTING_TECH_VIDEO),
+                       "→ SWITCH_SHOOTING_TECH 4 = video (TELE)")
 
     def _pm_wb_kelvin(self, key: str = "wb_kelvin") -> int:
         try:

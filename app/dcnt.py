@@ -2443,12 +2443,12 @@ class App:
         if not (self.client and self.client.connected):
             self._log_ui("⚠ Not connected", 'err'); return
         if not self._recording:
-            # Time-lapse is a separate action from START_RECORD, not a mode
-            # flag on it — if the device (or the DwarfLab app) was left
-            # mid-time-lapse, START_RECORD alone wouldn't cancel that. Stop
-            # it defensively first so a normal recording always actually
-            # starts in plain video mode.
-            self._send(cmd_timelapse_stop(), "→ STOP_TIMELAPSE_PHOTO (ensure video mode)")
+            # No defensive STOP_TIMELAPSE_PHOTO here any more. 11 Dec 2026,
+            # from the PODS log: 0.6 s after that command, and before the
+            # recording had started, the Dwarf reported its TELE white balance
+            # switched from manual 2800 K to auto, then 7500 K once recording.
+            # It was only there to undo a time-lapse that a wrong WIDE WB
+            # command id used to start by accident; that id is fixed.
             self._send(cmd_record_start(), "→ START_RECORD")
             self._recording = True
             self._rec_btn.configure(text="■\nSTOP", bg=RED)

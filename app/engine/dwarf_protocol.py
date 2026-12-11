@@ -335,7 +335,9 @@ CMD_NAMES = {
     10002: 'PHOTOGRAPH',             12000: 'OPEN_CAMERA_WIDE',
     10005: 'START_RECORD',           10006: 'STOP_RECORD',
     10033: 'START_TIMELAPSE_PHOTO',  10034: 'STOP_TIMELAPSE_PHOTO',
-    16404: 'ENTER_CAMERA',
+    16404: 'ENTER_CAMERA',            16403: 'SWITCH_SHOOTING_TECH',
+    15269: 'NOTIFY_SHOOTING_TECH',   15270: 'NOTIFY_WB',
+    15275: 'NOTIFY_RECORD_STATE',
     14000: 'MOTOR_RUN',              14002: 'MOTOR_STOP',
     14006: 'JOYSTICK',               14008: 'JOYSTICK_STOP',
     14011: 'GET_POSITION',           15000: 'AUTOFOCUS',
@@ -411,6 +413,22 @@ def cmd_enter_camera(encode_type: int = 1):
     client_param = _varint((1 << 3) | 0) + _varint(encode_type)   # {1: encode_type}
     inner        = _f_bytes(1, client_param)                      # {1: client_param}
     return _packet(MOD_TASK_CENTER, CMD_GLOBAL_TASK_MANAGER_ENTER_CAMERA, inner)
+
+# Shooting technique within the current mode (task_center.ReqSwitchShootingTech
+# { int32 tech = 1; }, CMD 16403, stevejcl/dwarf_python_api multi_V3). Normal
+# mode offers 1 = photo, 3 = burst, 4 = video, 5 = time-lapse. The Dwarf keeps
+# the TELE white balance per technique: 11 Dec 2026, with the Dwarf in photo
+# and WB manual 2800 K, START_RECORD switched it to video and its own settings
+# page showed WB go 2800 -> 7500 K, then auto, within seconds. Put the Dwarf in
+# video BEFORE setting WB so a recording start has nothing to switch.
+CMD_GLOBAL_TASK_MANAGER_SWITCH_SHOOTING_TECH = 16403
+SHOOTING_TECH_PHOTO, SHOOTING_TECH_VIDEO = 1, 4
+
+
+def cmd_switch_shooting_tech(tech: int = SHOOTING_TECH_VIDEO) -> bytes:
+    inner = _varint((1 << 3) | 0) + _varint(int(tech))
+    return _packet(MOD_TASK_CENTER, CMD_GLOBAL_TASK_MANAGER_SWITCH_SHOOTING_TECH, inner)
+
 
 def cmd_open_camera_tele(binning: bool = False, rtsp_encode_type: int = 1):
     """Open the TELE camera. Call cmd_enter_camera() FIRST. Opening the camera is
