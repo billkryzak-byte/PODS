@@ -1,0 +1,107 @@
+# PODS — ProPixel Optical Detection System
+
+PODS drives a **Dwarf 3** smart telescope from a Windows PC to watch the sky,
+detect and follow objects (aircraft, satellites, faint few-pixel targets, flashes
+and streaks), record them, and build a labeled dataset from what it collects.
+
+It talks to the Dwarf 3 directly over its Wi-Fi (STA mode) WebSocket/protobuf
+API and reads both of its live video streams over RTSP (TELE and WIDE).
+
+## Applications
+
+| Launcher | What it does |
+|---|---|
+| `PODS Main.bat` | The main console: scope control (joystick, speed, focus, GOTO, gamepad), live TELE and WIDE video, **AutoCollect** (record, download and run detection in cycles) and **SKY TRACK** (watch, lock and follow). |
+| `First-Flight Wizard.bat` | First-run setup: putting the Dwarf in STA mode, finding its IP on the network, and a live connection checklist. PODS Main opens it automatically if it has no remembered IP. |
+| `Clip Vault.bat` | Browse recorded runs and individual detected clips, with thumbnails, tags and playback. |
+| `Video Analyzer.bat` | Forensic single-video player with a motion-vector trail overlay; exports the overlay burned into a new video. |
+| `PODS Main (debug).bat` | Same as PODS Main, but writes a startup log (`pods_launch_debug.log`) and keeps the window open, for diagnosing launch problems. |
+
+Command-line tools in `app/`:
+
+- `sky_label.py` / `sky_label_gui.py`: labeling workbench. A triage classifier auto-labels known objects and routes unknowns to a human review queue; corrected labels retrain it.
+- `sky_vlm.py`: optional local vision-language model that proposes candidate labels for a human to accept or reject.
+- `sky_track_replay.py`: run the SKY TRACK detector/tracker on a recorded video, with no telescope. Useful for tuning.
+- `tools_ircut.py`: read or set the TELE IR-cut filter alongside a running PODS.
+
+## Requirements
+
+- Windows 10 or 11
+- Python 3.11 to 3.14 on `PATH`
+- A Dwarf 3 on the same network as the PC (STA mode)
+- An NVIDIA GPU is recommended. Without one, PODS runs on the CPU, more slowly, especially AI labeling.
+
+## Install
+
+1. Install Python from <https://www.python.org/downloads/> and tick **Add python.exe to PATH**.
+2. Run `install.bat`.
+
+The installer checks the system, creates a local `.venv`, installs PyTorch
+(CUDA 12.8 for RTX 50-series, CUDA 12.1 for older NVIDIA cards, otherwise CPU),
+installs `requirements-base.txt` and `requirements-optional.txt`, and creates
+Desktop and Start-menu shortcuts. It can resume if interrupted.
+
+To remove PODS, run `Uninstall.bat`. **It deletes this whole folder, including
+captured recordings and the label database**, so copy out anything you want to keep first.
+
+## SKY TRACK
+
+SKY TRACK (a card in PODS Main) watches the TELE field, locks on when a moving
+object is confirmed, steers the Dwarf to keep it centred, records it, then
+returns to the watch spot and re-arms.
+
+- **ARM WATCH / DISARM** starts and stops it. **CALIBRATE** measures how the image moves when the mount moves; run it with clouds or a landmark in view before relying on tracking.
+- Detects bright points, coloured navigation lights and dark silhouettes (jets against daytime sky). Stars are rejected: a track whose target never moves is ended as "stationary (star)".
+- A picture-in-picture crop of the tracked object is shown bottom-right in the TELE view.
+- Moving the mount by hand while armed pauses SKY TRACK; it re-arms about 1.5 s after the slew stops, with the new position as the watch spot.
+- Each track is saved to `app/TrackRuns/run_<date>_<time>/` as an MP4 plus a CSV of measurements.
+- Settings and calibration are stored in `app/sky_track_config.json`.
+
+### Sun guard
+
+The TELE camera must never point at the Sun. PODS finds the Sun in the WIDE
+view (a clipped core surrounded by bright sky in every direction) and draws
+rings around it there:
+
+| Ring | Rule |
+|---|---|
+| 5° (red) | If the TELE aim comes this close, PODS ends any track and slews directly away from the Sun until it is 15° clear, then stops and disarms. |
+| 8° (amber) | No arming, and no tracking motion towards the Sun. |
+| 15° (green) | Where the move-away stops. |
+
+If the WIDE feed is lost, PODS stops rather than moves. Each time the guard
+acts, it saves the WIDE frame it acted on to `app/TrackRuns/sun_guard/`.
+Ring sizes assume a 45° WIDE field of view, which has not been verified.
+
+## Repository layout
+
+```
+install.bat, *.bat      launchers and installer entry point
+tools/install_gui.py    installer (stdlib only)
+app/                    applications (see above)
+app/engine/             GUI-free modules: Dwarf protocol, network discovery,
+                        sky tracker, label database, video I/O, export
+app/tests/              unit tests and offline evaluation scripts
+assets/                 logo and icon
+```
+
+`app/engine/sky_tracker_next.py` is a candidate version of the tracker
+(holds tracks through trees and hovering, and refuses to lock onto clouds). It
+is tested offline but **PODS does not load it**; the live tracker is
+`app/engine/sky_tracker.py`.
+
+## Tests
+
+From `app/`:
+
+```
+..\.venv\Scripts\python.exe -m unittest tests.test_sky_tracker -v
+```
+
+These run without a telescope or camera.
+
+## Not in this repository
+
+Recordings, downloads, track clips, the label database, trained model files,
+local settings (`app/config.json`, `app/ip_history.json`) and the Python
+environment stay on the local machine (see `.gitignore`).
