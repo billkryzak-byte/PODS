@@ -189,6 +189,16 @@ class TrackerConfig:
     # 5% false-measurement rate — far below min_measured_frac, so noise alone
     # can't keep a dead track alive. (k4 / SNR>=4.5: 39% but 20% noise.)
     track_k_sigma: float = 4.5
+    # Aim at the whole object, not its brightest spot (11 Dec 2026: a 737 at
+    # 100+ px was held by its wingtip light and nose glint). After the point
+    # detector picks the target, the connected object around it (anything
+    # differing from the local sky, closed to join wings/fuselage) gives the
+    # aim point. Small objects (< obj_min_extent_px) and objects running off
+    # the obj_half_px window (cloud) keep the point measurement.
+    obj_centroid: bool = True
+    obj_half_px: int = 150
+    obj_min_extent_px: int = 40        # a 25-35 px jet with its contrail head flickered in and out
+    obj_hold_s: float = 1.0
     track_max_area: int = 2000         # while tracking, the target may grow (a sun
                                        # glint on an aircraft reached 125 px, 9 Dec)
     track_min_contrast: float = 4.0
@@ -500,6 +510,44 @@ def background_comotion(ga, xa, ya, gb, xb, yb, vdir=None, half=96, core=12, ban
     return math.hypot(dx, dy) / s, float(resp), tex
 
 
+def object_centroid(frame, x, y, half=150, k=5.0, min_c=10.0, close_px=9, min_extent=24):
+    """Centre of the whole object around a tracked point (full-frame px), as
+    (cx, cy, w, h), or None if it is small (the point already is the object)
+    or not separable from its surroundings within the window."""
+    H, W = frame.shape[:2]
+    x0, y0 = int(max(0, x - half)), int(max(0, y - half))
+    x1, y1 = int(min(W, x + half)), int(min(H, y + half))
+    if x1 - x0 < 40 or y1 - y0 < 40:
+        return None
+    crop = cv2.blur(frame[y0:y1, x0:x1].astype(np.float32), (3, 3))
+    bg = cv2.blur(crop, (61, 61))
+    diff = np.abs(crop - bg).max(axis=2)
+    bd = 6
+    bdiff = np.concatenate([diff[:bd].ravel(), diff[-bd:].ravel(),
+                            diff[:, :bd].ravel(), diff[:, -bd:].ravel()])
+    med = float(np.median(bdiff))
+    sig = max(1.4826 * float(np.median(np.abs(bdiff - med))), 0.5)
+    m = (diff > max(med + k * sig, min_c)).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE,
+                         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_px, close_px)))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    px, py = int(round(x - x0)), int(round(y - y0))
+    win = lab[max(0, py - 6):py + 7, max(0, px - 6):px + 7]
+    ids = [i for i in np.unique(win) if i > 0]
+    if not ids:
+        return None
+    i = max(ids, key=lambda j: st[j, cv2.CC_STAT_AREA])
+    bx, by, bw, bh = (int(v) for v in st[i][:4])
+    if bx <= 1 or by <= 1 or bx + bw >= lab.shape[1] - 1 or by + bh >= lab.shape[0] - 1:
+        return None
+    if max(bw, bh) < min_extent:
+        return None
+    ys, xs = np.nonzero(lab == i)
+    w = diff[ys, xs]
+    tw = float(w.sum()) or 1.0
+    return (x0 + float((xs * w).sum()) / tw, y0 + float((ys * w).sum()) / tw, bw, bh)
+
+
 @dataclass
 class Tentative:
     tid: int
@@ -803,6 +851,8 @@ class SkyTrackEngine:
         self.rej = {}
         self._gbuf: deque = deque()     # (t, half-scale grey) in WATCH
         self._tbuf: deque = deque()     # (t, grey, x, y) in TRACK (slow tracks)
+        self._obj_off = None              # whole-object centre minus detected spot (px)
+        self._obj_t = -1e9
         self._bg_check_t = -1e9
         self._bg_hits = 0
         self.bg_vetoes = 0
@@ -930,7 +980,7 @@ class SkyTrackEngine:
         self._clutter_t = -1e9
         self.occluded = False
         self.rej = {}
-        self._tbuf = deque(); self._bg_check_t = -1e9; self._bg_hits = 0
+        self._tbuf = deque(); self._obj_off = None; self._obj_t = -1e9; self._bg_check_t = -1e9; self._bg_hits = 0
         self.end_reason = ""
         res.state = TRACK
         res.event = "lock"
@@ -954,6 +1004,13 @@ class SkyTrackEngine:
         m_eff = np.array(self.integ.pos(t_eff - cfg.mount_lag_s))
         tgt = kf.x[:2]
         pred_px = c - S @ (tgt - m_eff)
+        # The filter follows the object's centre; the point detector finds a
+        # spot on it. Search around where that spot should be.
+        pred_obj = pred_px
+        off = None
+        if cfg.obj_centroid and self._obj_off is not None and t - self._obj_t <= cfg.obj_hold_s:
+            off = self._obj_off
+            pred_px = pred_px - np.array(off)
         # Gate grows while coasting.
         coast = t - self._last_meas_t
         dpp = self.deg_per_px(W)
@@ -1010,7 +1067,20 @@ class SkyTrackEngine:
             score = bl.snr / (1.0 + d / (0.35 * r))
             if best is None or score > best[0]:
                 best = (score, bl, d)
-        res = FrameResult(self.state, t, blobs, pred_px=tuple(pred_px), search_roi=roi,
+        aim = None
+        if best is not None:
+            bl0 = best[1]
+            aim = (bl0.x, bl0.y)
+            if cfg.obj_centroid:
+                oc = object_centroid(frame, bl0.x, bl0.y, half=cfg.obj_half_px,
+                                     min_extent=cfg.obj_min_extent_px)
+                if oc is not None:
+                    self._obj_off = (oc[0] - bl0.x, oc[1] - bl0.y)
+                    self._obj_t = t
+                    aim = (oc[0], oc[1])
+                elif off is not None:
+                    aim = (bl0.x + off[0], bl0.y + off[1])
+        res = FrameResult(self.state, t, blobs, pred_px=tuple(pred_obj), search_roi=roi,
                           track_id=self._track_n)
         bgfeat = False
         if cfg.bg_veto and cfg.bg_track_hits > 0 and not self._moved:
@@ -1051,7 +1121,7 @@ class SkyTrackEngine:
             # ~ 0.8 sky degrees), so the limit is in real degrees.
             far = math.hypot(mx0, my0) * self.sky_deg_per_joy_deg() > cfg.max_excursion_deg
         if best is not None:
-            zb = m_eff + A @ (np.array([best[1].x, best[1].y]) - c)
+            zb = m_eff + A @ (np.array(aim) - c)
             self._meas.append((t_eff, float(zb[0]), float(zb[1])))
         while self._meas and t_eff - self._meas[0][0] > cfg.stationary_window_s:
             self._meas.popleft()
@@ -1087,7 +1157,7 @@ class SkyTrackEngine:
             return res
         if best is not None:
             bl = best[1]
-            z = m_eff + A @ (np.array([bl.x, bl.y]) - c)
+            z = m_eff + A @ (np.array(aim) - c)
             kf.update(float(z[0]), float(z[1]))
             self._innov.append(best[2])
             self._areas.append(bl.area)
@@ -1096,7 +1166,7 @@ class SkyTrackEngine:
             self._frames_tracked += 1
             self._snr = bl.snr
             self.state = TRACK
-            res.target_px = (bl.x, bl.y)
+            res.target_px = aim
             res.measured = True
             res.snr = bl.snr
         else:
