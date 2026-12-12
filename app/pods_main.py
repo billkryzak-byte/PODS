@@ -5,9 +5,9 @@ pods_main.py — PODS Main shell (design doc v1.1, Section 5 "PODS Main
 Screen", Fig. 3).
 
 Phase 2 of the PODS refactor. Re-skins do.py's CombinedApp rather than
-rewriting its engine: telescope connection, StreamDetector, and the whole
-AutoCollect record/download/detect state machine are inherited unchanged
-from do.CombinedApp. This module replaces how both the left control rail
+rewriting its engine: telescope connection, StreamDetector and the per-file
+detection pipeline are inherited from do.CombinedApp. (AutoCollect itself is
+no longer offered here; _ac_start is overridden to do nothing.) This module replaces how both the left control rail
 and the right-hand panel are laid out —
 
     Zone B  Scope Control rail (draggable joystick pad + nudge arrows,
@@ -15,8 +15,10 @@ and the right-hand panel are laid out —
             to 570, HOME + ZENITH one-tap gotos, gamepad status) — an
             ADVANCED drawer holds calibration, GOTO-by-coordinates, the
             compass/heading-slant readout, and camera ISP controls.
-    Zone C  AutoCollect Mission panel (cycles box, START/STOP REC/STOP ALL,
-            four-bar status stack, mission bar, activity feed)
+    Zone C  Safety Management (Sun Safety on/off, Sun Safe settings), then
+            SKY TRACK and the ACTIVITY card (STOP ALL, DETECT / EXPORT
+            progress for Detect File / Folder, activity feed). The AutoCollect
+            Mission panel that used to be here was removed on 12 Dec 2026.
     Zone D  Action dock (VIEW CLIPS / AI LABEL CLIPS / EXPORT ZIP / UPLOAD)
     Zone E  Tonight card
 
@@ -330,7 +332,6 @@ class PodsMainApp(do.CombinedApp):
         self._pm_detect_file_idx = 0
         self._pm_detect_file_total = 0
         self._pm_last_progress_feed = 0.0
-        self._pm_last_ac_active = False
         self._feed_seen: set[str] = set()
         self._last_thumb_path: "Path | None" = None
         self._thumb_photo = None  # keep a reference so Tk doesn't GC it
@@ -844,12 +845,14 @@ class PodsMainApp(do.CombinedApp):
                  anchor='w', wraplength=390, justify='left').pack(
             fill='x', padx=8, pady=(8, 6))
 
-        self._build_mission_panel(body)
+        self._build_mission_panel(body)     # detection state only, no widgets
+        self._build_safety_panel(body)
         # SKY TRACK (watch the TELE field, lock on to a small white mover and
         # follow it) — see sky_track_panel.py / engine/sky_tracker.py.
         import sky_track_panel
         self._skytrack = sky_track_panel.SkyTrackController(self)
         self._skytrack.build_card(body)
+        self._build_activity_panel(body)
         self._build_tonight_card(body)
 
         # do.CombinedApp._build_download_analyze_block does double duty: as
@@ -869,14 +872,12 @@ class PodsMainApp(do.CombinedApp):
         self._build_action_dock(body)
 
     # ------------------------------------------------------------------
-    # Zone C — AutoCollect Mission panel
+    # Detection state (was the AutoCollect Mission panel, removed 12 Dec 2026)
     # ------------------------------------------------------------------
     def _build_mission_panel(self, parent) -> None:
-        # AutoCollect state — identical to do.CombinedApp._build_autocollect_block's
-        # own state-init block (do.py lines ~3059-3092). Required verbatim: this
-        # class replaces that method's widget layout entirely but every inherited
-        # AutoCollect method (_ac_start, _ac_stop, _ac_detect_worker, _ac_tick, ...)
-        # still depends on every one of these attributes existing.
+        # State from do.CombinedApp._build_autocollect_block's state-init block.
+        # Detect File / Detect Folder reuse the inherited per-file detection
+        # (_ac_detect_file, _ac_set_status, the detect viewer), which reads these.
         self._ac_active = False
         self._ac_capture_active = False
         self._ac_capture_done = False
@@ -905,113 +906,217 @@ class PodsMainApp(do.CombinedApp):
         self._ac_thr_lock = threading.Lock()
         self._ac_thr_override = do.SENSITIVITY_BY_NAME[do.DEFAULT_SENSITIVITY]
 
+        # AutoCollect was removed from PODS Main on 12 Dec 2026. The inherited
+        # per-file detection (Detect File / Detect Folder) still reads these,
+        # so they exist as plain variables / never-shown widgets.
+        hid = tk.Frame(parent)                      # never packed
+        self._ac_cycles_var = tk.StringVar(value="1")
+        self._ac_minutes_var = tk.StringVar(value="10")
+        self._ac_btn = tk.Button(hid)
+        self._ac_step_var = tk.StringVar(value="idle")
+        self._ac_runs_var = tk.StringVar(value="")
+        self._ac_batt_var = tk.StringVar(value="")
+        self._ac_time_var = tk.StringVar(value="")
+        self._ac_rec_status_var = tk.StringVar(value="Standby")
+        self._ac_rec_status_lbl = tk.Label(hid)
+        self._ac_rec_bar = do.CanvasProgressBar(hid, height=1, fill=pt.CYAN)
+        self._ac_dl_var = tk.StringVar(value="")
+        self._ac_dl_status_var = tk.StringVar(value="Standby")
+        self._ac_dl_status_lbl = tk.Label(hid)
+        self._ac_dl_bar = do.CanvasProgressBar(hid, height=1, fill=pt.AMBER)
+        self._ac_cycles_bar = do.CanvasProgressBar(hid, height=1, fill=pt.PURPLE)
+        self._ac_daynight_var = tk.BooleanVar(value=do.DO_DEFAULT_DAY_MODE)
+        self._ac_daynight_btn = tk.Button(hid)
+        self._ac_lens_status_var = tk.StringVar(value="idle")
+        self._ac_lens_vars = {k: tk.StringVar(value="--")
+                              for k in ("frames", "fps", "written", "elapsed")}
+        self._ac_sens_var = tk.StringVar(value=do.DEFAULT_SENSITIVITY)
+        self._ac_toptracks_var = tk.StringVar(value="")
+        self._ac_det_var = tk.StringVar(value="")
+        self._ac_stats_var = tk.StringVar(value="")
+
+    # AutoCollect is gone: nothing in PODS Main can start a mission.
+    def _ac_start(self):
+        self._log_ui("AutoCollect has been removed from PODS Main.", 'err')
+
+    def _ac_toggle(self):
+        self._ac_start()
+
+    # ------------------------------------------------------------------
+    # Zone C — Safety Management (Sun Safe settings for SKY TRACK)
+    # ------------------------------------------------------------------
+    _SUN_ROWS = (("stop", "sun_stop_deg", "Move away inside"),
+                 ("keepout", "sun_keepout_deg", "No arming inside"),
+                 ("safe", "sun_safe_deg", "Move away until"))
+
+    def _build_safety_panel(self, parent) -> None:
+        import sky_track_panel as stp
+        cfg = load_config()
+        vals = {"stop": stp.SUN_STOP_DEG, "keepout": stp.SUN_KEEPOUT_DEG,
+                "safe": stp.SUN_SAFE_DEG}
+        try:
+            saved = {k: float(cfg[ck]) for k, ck, _ in self._SUN_ROWS if ck in cfg}
+            trial = {**vals, **saved}
+            if stp.set_sun_limits(trial["stop"], trial["keepout"], trial["safe"]) is None:
+                vals = trial
+        except (TypeError, ValueError):
+            pass
+        self._sun_vals = vals
+        # Sun Safety always starts ON: Off is for this session only.
+        stp.set_sun_guard(True)
+
         card = tk.Frame(parent, bg=pt.PANEL, highlightthickness=1,
                         highlightbackground=pt.CARD_BORDER)
         card.pack(fill='x', padx=6, pady=(0, 8))
-
-        tk.Label(card, text="AUTOCOLLECT MISSION", font=pt.FM, fg=pt.CYAN,
+        self._safety_card = card
+        tk.Label(card, text="SAFETY MANAGEMENT", font=pt.FM, fg=pt.CYAN,
                  bg=pt.PANEL, anchor='w').pack(fill='x', padx=10, pady=(8, 4))
 
-        # ── Cycles box: "Run for [N] cycles  ->  N x 10 min = H h M m total" ──
-        # +/- controlled, not typeable — mirrors the FOCUS control's pattern
-        # so there's no invalid/free-text state to guard against.
-        cyc_row = tk.Frame(card, bg=pt.PANEL); cyc_row.pack(fill='x', padx=10, pady=(0, 2))
-        tk.Label(cyc_row, text="Run for", font=pt.FL, fg=pt.TXT, bg=pt.PANEL).pack(side='left')
-        self._ac_cycles_var = tk.StringVar(value="6")
-        cm = tk.Button(cyc_row, text=" − ", font=('Consolas', 11, 'bold'), bg=pt.BTNBG,
-                      fg=pt.TXTBR, relief='flat', activebackground=dcnt.ACCENT,
-                      cursor='hand2', command=lambda: self._pm_cycles_step(-1))
-        cm.pack(side='left', padx=(6, 2))
-        self._pm_cycles_entry = tk.Label(
-            cyc_row, textvariable=self._ac_cycles_var, font=pt.F_HUD,
-            width=3, justify='center', bg=pt.BTNBG, fg=pt.TXTBR)
-        self._pm_cycles_entry.pack(side='left', padx=2)
-        cp = tk.Button(cyc_row, text=" + ", font=('Consolas', 11, 'bold'), bg=pt.BTNBG,
-                      fg=pt.TXTBR, relief='flat', activebackground=dcnt.ACCENT,
-                      cursor='hand2', command=lambda: self._pm_cycles_step(1))
-        cp.pack(side='left', padx=(2, 6))
-        tk.Label(cyc_row, text="cycles  (10 min each)", font=pt.FL, fg=pt.TXT,
+        top = tk.Frame(card, bg=pt.PANEL); top.pack(fill='x', padx=10, pady=(0, 4))
+        tk.Label(top, text="Sun Safety", font=pt.FL, fg=pt.TXTBR,
                  bg=pt.PANEL).pack(side='left')
-        self._ac_cycles_var.trace_add('write', self._pm_on_cycles_changed)
+        self._sun_off_btn = tk.Button(
+            top, text="OFF", font=pt.FSB, width=5, relief='flat', bd=0,
+            cursor='hand2', command=lambda: self._pm_set_sun_safety(False))
+        self._sun_off_btn.pack(side='right')
+        self._sun_on_btn = tk.Button(
+            top, text="ON", font=pt.FSB, width=5, relief='flat', bd=0,
+            cursor='hand2', command=lambda: self._pm_set_sun_safety(True))
+        self._sun_on_btn.pack(side='right', padx=(0, 3))
 
-        self._pm_cycles_helper = tk.StringVar(value="")
-        tk.Label(card, textvariable=self._pm_cycles_helper, font=pt.FS,
-                 fg=pt.TXT, bg=pt.PANEL, anchor='w').pack(fill='x', padx=10)
-        self._pm_on_cycles_changed()
+        tk.Label(card, text="SUN SAFE SETTINGS  (degrees from the TELE aim)",
+                 font=pt.FSB, fg=pt.TXT, bg=pt.PANEL, anchor='w').pack(
+            fill='x', padx=10, pady=(4, 2))
+        self._sun_val_lbls = {}
+        self._sun_step_btns = []
+        for key, _ck, label in self._SUN_ROWS:
+            row = tk.Frame(card, bg=pt.PANEL); row.pack(fill='x', padx=10, pady=1)
+            tk.Label(row, text=label, font=pt.FL, fg=pt.TXT, bg=pt.PANEL,
+                     width=18, anchor='w').pack(side='left')
+            bm = tk.Button(row, text=" − ", font=('Consolas', 11, 'bold'),
+                           bg=pt.BTNBG, fg=pt.TXTBR, relief='flat',
+                           activebackground=dcnt.ACCENT, cursor='hand2',
+                           command=lambda k=key: self._pm_sun_step(k, -1))
+            bm.pack(side='left', padx=(6, 2))
+            lbl = tk.Label(row, text="", font=pt.F_HUD, width=4,
+                           bg=pt.BTNBG, fg=pt.TXTBR)
+            lbl.pack(side='left', padx=2)
+            bp = tk.Button(row, text=" + ", font=('Consolas', 11, 'bold'),
+                           bg=pt.BTNBG, fg=pt.TXTBR, relief='flat',
+                           activebackground=dcnt.ACCENT, cursor='hand2',
+                           command=lambda k=key: self._pm_sun_step(k, 1))
+            bp.pack(side='left', padx=(2, 0))
+            self._sun_val_lbls[key] = lbl
+            self._sun_step_btns += [bm, bp]
 
-        # Cycle length is hard-set to 10 minutes (locked decision) — no
-        # dropdown shown; the underlying business logic still reads
-        # self._ac_minutes_var, so it's created but never exposed as a UI
-        # control the operator can change.
-        self._ac_minutes_var = tk.StringVar(value="10")
+        self._sun_note_var = tk.StringVar(value="")
+        self._sun_note_lbl = tk.Label(
+            card, textvariable=self._sun_note_var, font=pt.FS, fg=pt.TXT,
+            bg=pt.PANEL, anchor='w', wraplength=430, justify='left')
+        self._sun_note_lbl.pack(fill='x', padx=10, pady=(4, 0))
+        self._sun_now_var = tk.StringVar(value="")
+        tk.Label(card, textvariable=self._sun_now_var, font=pt.FS, fg=pt.TXT,
+                 bg=pt.PANEL, anchor='w').pack(fill='x', padx=10, pady=(0, 8))
+        self._pm_sun_refresh()
 
-        # ── Three big buttons: START / STOP REC / STOP ALL ──
-        btn_font = pt.F_HUD_BTN
-        brow = tk.Frame(card, bg=pt.PANEL); brow.pack(fill='x', padx=10, pady=(8, 2))
-        self._pm_start_btn = tk.Button(
-            brow, text="⏺ START", font=btn_font, fg='black',
-            bg=pt.GREEN, activebackground=pt.GREEN, relief='flat', bd=0,
-            padx=4, pady=3, cursor='hand2', command=self._ac_start)
-        self._pm_start_btn.pack(side='left', fill='x', expand=True, padx=(0, 3))
-        self._pm_stoprec_btn = tk.Button(
-            brow, text="■ STOP REC", font=btn_font, fg='black',
-            bg=pt.AMBER, activebackground=pt.AMBER, relief='flat', bd=0,
-            padx=4, pady=3, cursor='hand2',
-            command=lambda: self._ac_stop(reason="stopped by user"))
-        self._pm_stoprec_btn.pack(side='left', fill='x', expand=True, padx=3)
+    def _pm_sun_step(self, key: str, delta: int) -> None:
+        import sky_track_panel as stp
+        trial = dict(self._sun_vals)
+        trial[key] = trial[key] + delta
+        err = stp.set_sun_limits(trial["stop"], trial["keepout"], trial["safe"])
+        if err:
+            self._sun_note_var.set(f"Not changed: {err}")
+            self._sun_note_lbl.configure(fg=pt.AMBER)
+            return
+        self._sun_vals = trial
+        cfg = load_config()
+        for k, ck, _ in self._SUN_ROWS:
+            cfg[ck] = trial[k]
+        save_config(cfg)
+        self._log_ui(f"Sun Safe settings: move away inside {trial['stop']:g}°, "
+                     f"no arming inside {trial['keepout']:g}°, "
+                     f"move away until {trial['safe']:g}°", 'info')
+        self._pm_sun_refresh()
+
+    def _pm_set_sun_safety(self, on: bool) -> None:
+        import sky_track_panel as stp
+        if on == stp.SUN_GUARD_ON:
+            return
+        if not on and not messagebox.askyesno(
+                "Turn Sun Safety off?",
+                "With Sun Safety off, SKY TRACK will not stop or move away "
+                "if the telephoto points at the Sun, and it will arm at any "
+                "distance from it.\n\nThe Sun can permanently damage the "
+                "telephoto sensor.\n\nIt turns back on when PODS restarts.\n\n"
+                "Turn Sun Safety off?", icon='warning', default='no'):
+            return
+        stp.set_sun_guard(on)
+        self._log_ui("SUN SAFETY turned ON" if on else
+                     "SUN SAFETY turned OFF by the operator — the telephoto "
+                     "is not protected from the Sun", 'info' if on else 'err')
+        self._pm_feed("☀ Sun Safety ON" if on else "⚠ Sun Safety OFF", raw=True)
+        self._pm_sun_refresh()
+
+    def _pm_sun_refresh(self) -> None:
+        """Repaint the Safety Management card from the live guard state."""
+        import sky_track_panel as stp
+        on = stp.SUN_GUARD_ON
+        self._sun_on_btn.configure(
+            bg=(pt.GREEN if on else pt.BTNBG), fg=('black' if on else pt.TXT),
+            activebackground=(pt.GREEN if on else pt.BTNBG))
+        self._sun_off_btn.configure(
+            bg=(pt.BTNBG if on else pt.RED), fg=(pt.TXT if on else 'white'),
+            activebackground=(pt.BTNBG if on else pt.RED))
+        self._safety_card.configure(
+            highlightbackground=(pt.CARD_BORDER if on else pt.RED))
+        for key, lbl in self._sun_val_lbls.items():
+            lbl.configure(text=f"{self._sun_vals[key]:g}°",
+                          fg=(pt.TXTBR if on else pt.DISABLED_FG))
+        if on:
+            self._sun_note_var.set(
+                "On: SKY TRACK ends a track and moves away from the Sun, "
+                "and will not arm close to it.")
+            self._sun_note_lbl.configure(fg=pt.TXT)
+        else:
+            self._sun_note_var.set(
+                "OFF: the telephoto is NOT protected from the Sun. "
+                "Turns back on when PODS restarts.")
+            self._sun_note_lbl.configure(fg=pt.RED)
+
+    def _pm_sun_refresh_now(self) -> None:
+        """The 'Sun now' line: what the WIDE check last saw."""
+        stc = getattr(self, "_skytrack", None)
+        if stc is None:
+            return
+        if time.monotonic() - getattr(stc, "_sun_t", -1e9) > 3.0:
+            txt = "Sun now: not being checked (checked while SKY TRACK is armed)"
+        elif stc.sun_seen is None and stc.sun_vetoed is not None:
+            txt = (f"Sun now: bright patch ignored (WIDE exposure "
+                   f"{stc.sun_vetoed}, the Sun reads 0)")
+        elif stc.sun_seen is None:
+            txt = "Sun now: not in the WIDE view"
+        else:
+            txt = f"Sun now: {stc.sun_seen[2]:.0f}° from the TELE aim"
+        if self._sun_now_var.get() != txt:
+            self._sun_now_var.set(txt)
+
+    # ------------------------------------------------------------------
+    # Detection card: STOP ALL, DETECT / EXPORT progress (Detect File /
+    # Detect Folder) and the activity feed.
+    # ------------------------------------------------------------------
+    def _build_activity_panel(self, parent) -> None:
+        card = tk.Frame(parent, bg=pt.PANEL, highlightthickness=1,
+                        highlightbackground=pt.CARD_BORDER)
+        card.pack(fill='x', padx=6, pady=(0, 8))
+        head = tk.Frame(card, bg=pt.PANEL); head.pack(fill='x', padx=10, pady=(8, 4))
+        tk.Label(head, text="ACTIVITY", font=pt.FM, fg=pt.CYAN,
+                 bg=pt.PANEL, anchor='w').pack(side='left')
         self._pm_stopall_btn = tk.Button(
-            brow, text="⛔ STOP ALL", font=btn_font, fg='white',
+            head, text="⛔ STOP ALL", font=pt.FSB, fg='white',
             bg=pt.RED, activebackground=pt.RED, relief='flat', bd=0,
-            padx=4, pady=3, cursor='hand2', command=self._pm_stop_all_pressed)
-        self._pm_stopall_btn.pack(side='left', fill='x', expand=True, padx=(3, 0))
+            padx=8, pady=2, cursor='hand2', command=self._pm_stop_all_pressed)
+        self._pm_stopall_btn.pack(side='right')
 
-        # Keep the original single-button reference alive (inherited code
-        # sets self._ac_btn.configure(...) at a couple of transition
-        # points) but don't show it — it's a real widget, just ungridded.
-        self._ac_btn = tk.Button(card)
-
-        self._pm_reason_var = tk.StringVar(value="")
-        tk.Label(card, textvariable=self._pm_reason_var, font=pt.FS,
-                 fg=pt.AMBER, bg=pt.PANEL, anchor='w', wraplength=390,
-                 justify='left').pack(fill='x', padx=10, pady=(2, 6))
-
-        # ── Mission bar: CYCLE x OF y, ETA, wall-clock end time ──
-        self._pm_mission_var = tk.StringVar(value="No mission running")
-        tk.Label(card, textvariable=self._pm_mission_var, font=pt.FSB,
-                 fg=pt.TXTBR, bg=pt.PANEL, anchor='w').pack(
-            fill='x', padx=10, pady=(0, 6))
-
-        # ── Four-bar status stack: REC / DOWN / DETECT / EXPORT ──
-        self._ac_step_var = tk.StringVar(value="idle")
-        self._ac_runs_var = tk.StringVar(value="Run 0 of 0")
-        self._ac_batt_var = tk.StringVar(value="")
-        self._ac_time_var = tk.StringVar(value="")
-
-        self._ac_rec_status_var = tk.StringVar(value="Standby")
-        rec_row = tk.Frame(card, bg=pt.PANEL); rec_row.pack(fill='x', padx=10)
-        tk.Label(rec_row, text="REC", font=pt.FSB, fg=pt.TXT, bg=pt.PANEL,
-                 width=8, anchor='w').pack(side='left')
-        self._ac_rec_status_lbl = tk.Label(
-            rec_row, textvariable=self._ac_rec_status_var, font=pt.FS,
-            fg=pt.TXT, bg=pt.PANEL, anchor='e')
-        self._ac_rec_status_lbl.pack(side='left', fill='x', expand=True)
-        self._ac_rec_bar = do.CanvasProgressBar(card, height=18, fill=pt.CYAN)
-        self._ac_rec_bar.pack(fill='x', padx=10, pady=(1, 6))
-
-        self._ac_dl_var = tk.StringVar(value="")
-        self._ac_dl_status_var = tk.StringVar(value="Standby")
-        dl_row = tk.Frame(card, bg=pt.PANEL); dl_row.pack(fill='x', padx=10)
-        tk.Label(dl_row, text="DOWN", font=pt.FSB, fg=pt.TXT, bg=pt.PANEL,
-                 width=8, anchor='w').pack(side='left')
-        self._ac_dl_status_lbl = tk.Label(
-            dl_row, textvariable=self._ac_dl_status_var, font=pt.FS,
-            fg=pt.TXT, bg=pt.PANEL, anchor='e')
-        self._ac_dl_status_lbl.pack(side='left', fill='x', expand=True)
-        self._ac_dl_bar = do.CanvasProgressBar(card, height=18, fill=pt.AMBER)
-        self._ac_dl_bar.pack(fill='x', padx=10, pady=(1, 6))
-
-        self._ac_det_var = tk.StringVar(value="")
-        self._ac_stats_var = tk.StringVar(value="")
         self._ac_detect_status_var = tk.StringVar(value="Standby")
         det_row = tk.Frame(card, bg=pt.PANEL); det_row.pack(fill='x', padx=10)
         tk.Label(det_row, text="DETECT", font=pt.FSB, fg=pt.TXT, bg=pt.PANEL,
@@ -1023,9 +1128,6 @@ class PodsMainApp(do.CombinedApp):
         self._ac_detect_bar = do.CanvasProgressBar(card, height=18, fill=pt.GREEN)
         self._ac_detect_bar.pack(fill='x', padx=10, pady=(1, 6))
 
-        # Export progress (writing cropped clips to disk) — its own bar, not
-        # shared with Detect's (the two passes ran silently on top of each
-        # other otherwise, looking like a stuck summary build).
         self._ac_export_status_var = tk.StringVar(value="Standby")
         export_row = tk.Frame(card, bg=pt.PANEL); export_row.pack(fill='x', padx=10)
         tk.Label(export_row, text="EXPORT", font=pt.FSB, fg=pt.TXT, bg=pt.PANEL,
@@ -1037,85 +1139,12 @@ class PodsMainApp(do.CombinedApp):
         self._ac_export_bar = do.CanvasProgressBar(card, height=18, fill=pt.PURPLE)
         self._ac_export_bar.pack(fill='x', padx=10, pady=(1, 6))
 
-        # Kept for the inherited AutoCollect logic's cycles-overview bar
-        # (_ac_start/_ac_detect_drained call .reset()/.set() on it); folded
-        # into the mission-bar text above instead of shown as its own row.
-        self._ac_cycles_bar = do.CanvasProgressBar(card, height=1, fill=pt.PURPLE)
-
-        # ── Research-knob state the inherited AutoCollect logic still
-        # needs (day/night mode, sensitivity, live per-file stats) — kept
-        # as real Tk variables so nothing AttributeErrors, but not shown
-        # here; day/night + sensitivity are set once via ADVANCED instead
-        # of per-mission, matching "sensible presets baked in".
-        self._ac_daynight_var = tk.BooleanVar(value=do.DO_DEFAULT_DAY_MODE)
-        self._ac_daynight_btn = tk.Button(card)
-        self._ac_lens_status_var = tk.StringVar(value="idle")
-        self._ac_lens_vars = {k: tk.StringVar(value="--")
-                              for k in ("frames", "fps", "written", "elapsed")}
-        self._ac_sens_var = tk.StringVar(value=do.DEFAULT_SENSITIVITY)
-        self._ac_toptracks_var = tk.StringVar(value="")
-
-        # ── Activity feed ──
-        tk.Label(card, text="ACTIVITY", font=pt.FSB, fg=pt.TXT, bg=pt.PANEL,
-                 anchor='w').pack(fill='x', padx=10, pady=(2, 2))
         feed_frame = tk.Frame(card, bg=pt.PANEL)
         feed_frame.pack(fill='x', padx=10, pady=(0, 10))
         self._pm_feed_list = tk.Listbox(
             feed_frame, height=6, font=pt.FS, bg='#050810', fg=pt.TXT,
             relief='flat', bd=0, highlightthickness=0, activestyle='none')
         self._pm_feed_list.pack(fill='x')
-
-    def _pm_cycles_step(self, delta: int) -> None:
-        try:
-            n = int(self._ac_cycles_var.get())
-        except (TypeError, ValueError):
-            n = 1
-        n = max(1, min(99, n + delta))
-        self._ac_cycles_var.set(str(n))
-
-    def _pm_on_cycles_changed(self, *_args) -> None:
-        # _pm_cycles_step() always clamps to 1-99, so the value is always
-        # valid — no free-text entry to guard against anymore.
-        n = int(self._ac_cycles_var.get())
-        total_min = n * 10
-        h, m = divmod(total_min, 60)
-        total_txt = (f"{h}h {m}m" if h else f"{m}m")
-        self._pm_cycles_helper.set(f"{n} × 10 min = {total_txt} total")
-
-    # ------------------------------------------------------------------
-    # Hard STOP ALL — halts recording AND the detection backlog right
-    # away, instead of letting the backlog drain like _ac_stop() (the
-    # inherited STOP REC) does. New capability the design doc calls for
-    # (Section 5 Zone C / Section 6): the detect worker already supports
-    # a hard abort via self._ac_detect_stop (an Event it checks each
-    # queue iteration, previously only used at app-close/crash time) —
-    # this just gives it a UI entry point. A file already in progress
-    # inside pods.process_one_video() also stops immediately, not just
-    # between files: _ACDetectMonitor.get_pending_action() (do.py) reports
-    # "quit" once this Event is set, which detect_and_track checks once per
-    # frame — the same path an interactive 'q' keypress uses.
-    # ------------------------------------------------------------------
-    def _ac_stop_all(self, reason: str = "stopped by user") -> None:
-        if not self._ac_active:
-            return
-        self._ac_capture_active = False
-        self._ac_cancel_all()
-        if getattr(self, "_recording", False):
-            try:
-                self._toggle_record()
-            except Exception:
-                pass
-        self._ac_rec_start = None
-        if self._ac_detect_stop is not None:
-            self._ac_detect_stop.set()
-        if self._ac_detect_q is not None:
-            self._ac_detect_q.put(do._AC_DETECT_SENTINEL)
-        self._ac_capture_done = True
-        self._ac_capture_reason = f"{reason} (STOP ALL)"
-        self._ac_step_var.set(f"⚠ {reason} — stopping everything now")
-        self._ac_time_var.set("")
-        self._ac_log(f"STOP ALL requested ({reason}) — halting immediately, "
-                     f"not waiting for the detection backlog to drain")
 
     # ------------------------------------------------------------------
     # Zone E — Tonight card
@@ -1143,7 +1172,7 @@ class PodsMainApp(do.CombinedApp):
         # while a Detect File/Folder batch is running — see
         # _pm_refresh_tonight_card — so its label is a StringVar too, unlike
         # the other rows whose labels never change.
-        rows = [("cycles", "Cycles done"), ("clips", "Clips captured"),
+        rows = [("cycles", "Files done"), ("clips", "Clips captured"),
                 ("cpu", "CPU %"), ("storage", "Storage used")]
         for i, (key, label) in enumerate(rows):
             r, c = divmod(i, 2)
@@ -1169,9 +1198,7 @@ class PodsMainApp(do.CombinedApp):
     # window). Muted style — dark button face, colored text/icon instead
     # of a solid bright fill — rather than the four saturated block colors
     # this used before. AI LABEL CLIPS lives in Clip Vault instead of here
-    # (it's a clip-library operation, not a mission control) — this app
-    # still runs it automatically after every mission via
-    # _pm_maybe_auto_label(), just without a manual button of its own.
+    # (it's a clip-library operation).
     # ------------------------------------------------------------------
     def _build_action_dock(self, parent) -> None:
         card = tk.Frame(parent, bg=pt.PANEL, highlightthickness=1,
@@ -1294,10 +1321,6 @@ class PodsMainApp(do.CombinedApp):
     # two without touching _ac_active at all.
     # ------------------------------------------------------------------
     def _pm_detect_guard(self) -> bool:
-        if getattr(self, "_ac_active", False):
-            messagebox.showinfo(
-                "Detect", "Stop AutoCollect before running a manual detection.")
-            return False
         if self._pm_detect_running:
             messagebox.showinfo("Detect", "A detection batch is already running.")
             return False
@@ -1487,21 +1510,15 @@ class PodsMainApp(do.CombinedApp):
         self._pm_stop_all_dispatch()
 
     def _pm_stop_all_dispatch(self) -> None:
-        """STOP ALL is shared between AutoCollect and a manual Detect
-        File/Folder batch — the two are mutually exclusive in both
-        directions (_pm_detect_guard blocks a manual batch while a mission
-        runs; _ac_start blocks a mission while a batch runs), so whichever
-        is active is the one this stops."""
-        if getattr(self, "_ac_active", False):
-            self._ac_stop_all(reason="stopped by user")
-        elif self._pm_detect_running:
+        """STOP ALL: stops a running Detect File / Detect Folder batch."""
+        if self._pm_detect_running:
             self._pm_stop_manual_detect(reason="stopped by user")
 
     # ------------------------------------------------------------------
     # AI LABEL CLIPS — batch labeling (design doc Section 7). No manual
     # button here — that lives in Clip Vault (a clip-library operation, not
-    # a mission control) — this runs automatically after every mission via
-    # _pm_maybe_auto_label(), scoped to just that mission's clips.
+    # a mission control). It used to run automatically after every AutoCollect
+    # mission; with AutoCollect removed it runs only from Clip Vault.
     #
     # Uses run_browser.run_classification() in-process rather than shelling
     # out to sky_label.py's own scan/classify CLI commands: that function
@@ -1573,21 +1590,6 @@ class PodsMainApp(do.CombinedApp):
         else:
             self._pm_feed(f"⚠ AI labeling couldn't run — {status}", raw=True)
 
-    def _pm_maybe_auto_label(self) -> None:
-        """Auto-runs at the end of every mission (design doc Section 7).
-        Fires once per mission from _pm_refresh_loop's edge-detection on
-        _ac_active (True -> False), scoped to just that mission's own run
-        folder rather than the whole library — the manual button re-scans
-        everything for imported/old clips."""
-        if not load_config().get("auto_ai_label", True):
-            return
-        run_dir = getattr(self, "_ac_detect_run_dir", None)
-        if not run_dir or not Path(run_dir).exists():
-            return
-        clips = gather_clips(Path(run_dir))
-        if clips:
-            self._pm_ai_label_clips(clips, auto=True)
-
     # ==================================================================
     # Activity feed — friendly one-liners driven off the existing
     # AutoCollect status StringVars (read-only trace, no business-logic
@@ -1595,8 +1597,6 @@ class PodsMainApp(do.CombinedApp):
     # ==================================================================
     def _pm_wire_activity_feed(self) -> None:
         watch = [
-            (self._ac_rec_status_var, "REC"),
-            (self._ac_dl_status_var, "DOWN"),
             (self._ac_detect_status_var, "DETECT"),
         ]
         for var, tag in watch:
@@ -1632,6 +1632,8 @@ class PodsMainApp(do.CombinedApp):
             self._pm_feed(f"⚠ {text[1:].strip()}")
 
     def _pm_feed(self, line: str, raw: bool = False) -> None:
+        if not hasattr(self, "_pm_feed_list"):
+            return                      # logged before the ACTIVITY card exists
         ts = datetime.now().strftime('%H:%M:%S')
         self._pm_feed_list.insert('end', f"{ts}  {line}")
         if self._pm_feed_list.size() > 200:
@@ -1639,16 +1641,14 @@ class PodsMainApp(do.CombinedApp):
         self._pm_feed_list.see('end')
 
     # ==================================================================
-    # Periodic refresh: button greying (interlock matrix), mission bar,
-    # Tonight card, last-detection thumbnail. Read-only against the
-    # inherited AutoCollect state — never writes _ac_active/etc. itself.
+    # Periodic refresh: button greying,
+    # Tonight card, last-detection thumbnail, Sun-now line.
     # ==================================================================
     def _pm_refresh_loop(self) -> None:
         try:
             self._pm_refresh_buttons()
-            self._pm_refresh_mission_bar()
+            self._pm_sun_refresh_now()
             self._pm_refresh_tonight_card()
-            self._pm_check_mission_edge()
             self._pm_refresh_focus_entry()
         except Exception:
             pass
@@ -1670,52 +1670,10 @@ class PodsMainApp(do.CombinedApp):
         self._focus_goto_entry.delete(0, 'end')
         self._focus_goto_entry.insert(0, str(cur))
 
-    def _pm_check_mission_edge(self) -> None:
-        """Detects the moment a mission finishes (_ac_active True -> False,
-        which covers both the natural end-of-run and STOP ALL) purely by
-        polling the existing state — never writes _ac_active itself — and
-        fires the auto-label pass at that edge (design doc Section 7:
-        'Auto-runs at the end of every mission (and after STOP ALL if any
-        clips exist)')."""
-        active = getattr(self, "_ac_active", False)
-        if self._pm_last_ac_active and not active:
-            self._pm_maybe_auto_label()
-        self._pm_last_ac_active = active
-
     def _pm_refresh_buttons(self) -> None:
-        active = getattr(self, "_ac_active", False)
-        capturing = getattr(self, "_ac_capture_active", False)
-        da_active = getattr(self, "_da_active", False)
-        connected = bool(getattr(self, "client", None) and self.client.connected)
-
-        if not active:
-            start_reason = ""
-            if self._pm_detect_running:
-                start_reason = "a manual detect batch is running — stop it first"
-            elif da_active:
-                start_reason = "Download & Analyze is running — stop it first"
-            elif not connected:
-                start_reason = "connect to the Dwarf first"
-            start_ok = not self._pm_detect_running and not da_active and connected
-            self._pm_set_btn(self._pm_start_btn, start_ok,
-                             pt.GREEN if start_ok else pt.DISABLED_BG)
-            self._pm_set_btn(self._pm_stoprec_btn, False, pt.DISABLED_BG)
-            self._pm_set_btn(self._pm_stopall_btn, self._pm_detect_running,
-                             pt.RED if self._pm_detect_running else pt.DISABLED_BG)
-            self._pm_reason_var.set(start_reason)
-        elif capturing:
-            self._pm_set_btn(self._pm_start_btn, False, pt.DISABLED_BG)
-            self._pm_set_btn(self._pm_stoprec_btn, True, pt.AMBER)
-            self._pm_set_btn(self._pm_stopall_btn, True, pt.RED)
-            self._pm_reason_var.set("mission running — START locked while running")
-        else:
-            self._pm_set_btn(self._pm_start_btn, False, pt.DISABLED_BG)
-            self._pm_set_btn(self._pm_stoprec_btn, False, pt.DISABLED_BG)
-            self._pm_set_btn(self._pm_stopall_btn, True, pt.RED)
-            self._pm_reason_var.set(
-                "recording stopped — finishing detection (STOP ALL to abort now)")
-
-        detect_ok = (not active) and (not self._pm_detect_running)
+        running = self._pm_detect_running
+        self._pm_set_btn(self._pm_stopall_btn, True, pt.RED)
+        detect_ok = not running
         for b in (self._pm_detect_file_btn, self._pm_detect_folder_btn):
             b.configure(
                 state=('normal' if detect_ok else 'disabled'),
@@ -1727,38 +1685,16 @@ class PodsMainApp(do.CombinedApp):
         btn.configure(state=('normal' if enabled else 'disabled'),
                      bg=color, activebackground=color)
 
-    def _pm_refresh_mission_bar(self) -> None:
-        if not getattr(self, "_ac_active", False):
-            return
-        cycle = getattr(self, "_ac_cycle", 0)
-        total = getattr(self, "_ac_total_cycles", 0)
-        parts = [f"CYCLE {cycle} OF {total}"]
-        rec_start = getattr(self, "_ac_rec_start", None)
-        record_seconds = getattr(self, "_ac_record_seconds", 0)
-        if rec_start is not None and record_seconds:
-            now = time.monotonic()
-            seg_left = max(0, int(record_seconds - (now - rec_start)))
-            cycles_after = max(0, total - cycle)
-            total_left = seg_left + cycles_after * (record_seconds + do.AC_PAUSE_SECONDS)
-            parts.append(f"ETA {self._fmt_clock(total_left)}")
-            end_time = datetime.now().timestamp() + total_left
-            parts.append(f"ends ~{datetime.fromtimestamp(end_time).strftime('%H:%M')}")
-        self._pm_mission_var.set("   ·   ".join(parts))
-
     def _pm_refresh_tonight_card(self) -> None:
         if self._pm_detect_running:
             # Repurposed for a manual Detect File/Folder batch: "Cycles
             # done" becomes "Files done" — current file / total in the
             # batch — for as long as the batch is actually running.
-            self._pm_stat_label_vars["cycles"].set("Files done")
             total = getattr(self, "_pm_detect_file_total", 0)
             idx = getattr(self, "_pm_detect_file_idx", 0)
             self._pm_stat_vars["cycles"].set(f"{idx}/{total}" if total else "—")
         else:
-            self._pm_stat_label_vars["cycles"].set("Cycles done")
-            cycle = getattr(self, "_ac_cycle", 0)
-            total = getattr(self, "_ac_total_cycles", 0)
-            self._pm_stat_vars["cycles"].set(f"{cycle}/{total}" if total else "—")
+            self._pm_stat_vars["cycles"].set("—")
         self._pm_stat_vars["clips"].set(str(getattr(self, "_ac_clips_written", 0)))
         self._pm_stat_vars["cpu"].set(
             f"{psutil.cpu_percent():.0f}%" if PSUTIL_AVAILABLE else "—")

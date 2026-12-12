@@ -24,7 +24,7 @@ tested offline). This module is only the glue to PodsMainApp:
            armed at (dcnt._goto_run, open-loop dead reckoning), settle, re-arm.
 
 Safety: the tracker never commands faster than TrackerConfig.max_slew_dps,
-stops before a software stop, disarms if AutoCollect starts, and STOP ALL /
+stops before a software stop, and STOP ALL /
 the joystick ■ disarm it. "Move mount" can be unticked to run detection and
 tracking on the image only (no motor commands) for a dry run.
 """
@@ -75,15 +75,62 @@ SLOW_VECTORS = (0.005, 0.01, 0.02)
 # The Sun may be anywhere in WIDE; only the TELE field (2.93° × 1.65°, corners
 # ~1.7° from centre) must never see it. The margin beyond that covers the
 # approximate WIDE plate scale, any TELE/WIDE boresight offset and servo lag.
-SUN_STOP_DEG = 5.0       # TELE aim this close to the Sun → stop + end track / disarm
-SUN_KEEPOUT_DEG = 8.0    # inside this: no motion towards the Sun, and no arming
+SUN_STOP_DEG = 4.0       # (5.0 until 12 Dec 2026, lowered at the operator's request) TELE aim this close to the Sun → stop + end track / disarm
+SUN_KEEPOUT_DEG = 6.0    # (8.0 until 12 Dec 2026) inside this: no motion towards the Sun, and no arming
 SUN_SAFE_DEG = 15.0      # when the guard trips inside SUN_STOP_DEG, slew the aim
                          # directly away from the Sun until it is this far (or
                          # out of the WIDE frame), then stop and disarm
+SUN_GUARD_ON = True      # Safety Management switch (PODS Main). Off = the Sun is
+                         # still found and drawn in WIDE, but nothing acts on it.
 SUN_ESCAPE_VECTOR = 0.25 # joystick throttle for that move (~6°/s on the sky)
 SUN_ESCAPE_MAX_S = 10.0  # give up (stop) if it has not got clear by then
 SUN_CHECK_S = 0.5        # how often a WIDE frame is checked
 SUN_STALE_S = 3.0        # WIDE older than this = Sun position unknown
+# WIDE auto-exposure check (12 Dec 2026). The Dwarf reports the WIDE camera's
+# live auto-exposure index over its read-only HTTP port. Measured that morning:
+# the real Sun in the WIDE view pins it at index 0, gain 0 (the minimum); a
+# sunlit white fence that find_sun had taken for the Sun settled at index 6,
+# gain 2. So a bright patch is not the Sun while the camera is exposing above
+# SUN_EXP_MAX. Anything unknown counts as "could be the Sun".
+SUN_EXP_MAX = 2          # exposure index above this = not the Sun
+SUN_EXP_STALE_S = 3.0    # reading older than this = unknown
+SUN_EXP_SETTLE_S = 3.0   # index fell this recently = still adjusting, unknown
+SUN_EXP_PORT = 8082
+
+
+def exposure_rules_out_sun(exp, mode, age_s: float, since_drop_s: float) -> bool:
+    """True only when the WIDE camera is known to be on auto exposure, the
+    reading is fresh, it has not just been falling, and it is above the level
+    the real Sun forces. Every other case returns False (treat as the Sun)."""
+    if exp is None or mode != 0:
+        return False
+    if age_s > SUN_EXP_STALE_S or since_drop_s < SUN_EXP_SETTLE_S:
+        return False
+    return exp > SUN_EXP_MAX
+
+
+SUN_LIMITS = {"stop": (2.0, 20.0), "keepout": (2.0, 30.0), "safe": (5.0, 40.0)}
+
+
+def set_sun_limits(stop: float, keepout: float, safe: float) -> "str | None":
+    """Set the three Sun distances (degrees). Returns an error string, or None
+    when applied. Order must hold: stop < no-arming < safe distance."""
+    global SUN_STOP_DEG, SUN_KEEPOUT_DEG, SUN_SAFE_DEG
+    for name, v in (("stop", stop), ("keepout", keepout), ("safe", safe)):
+        lo, hi = SUN_LIMITS[name]
+        if not lo <= v <= hi:
+            return f"{name} {v:g}° is outside {lo:g}-{hi:g}°"
+    if not stop < keepout < safe:
+        return "must be: move-away < no-arming < safe distance"
+    SUN_STOP_DEG, SUN_KEEPOUT_DEG, SUN_SAFE_DEG = float(stop), float(keepout), float(safe)
+    return None
+
+
+def set_sun_guard(on: bool) -> None:
+    global SUN_GUARD_ON
+    SUN_GUARD_ON = bool(on)
+
+
 SLOW_MOVE_S = 2.5
 SLEW_SETTLE_S = 1.5      # after a manual slew ends, wait this long, then re-arm
 
@@ -116,6 +163,13 @@ class SkyTrackController:
         self._last_t = None
         self.locks = 0
         self._sun = None              # (dx_deg, dy_deg, dist_deg) in WIDE, or None
+        self.sun_seen = None          # same, but also set while the guard is off
+        self.sun_vetoed = None        # WIDE exposure index that ruled a bright patch out
+        self._wexp = (None, None, -1e9)   # WIDE (exposure index, mode, time read)
+        self._wexp_drop_t = -1e9          # when the index last fell
+        self._wexp_thread = None
+        self._wexp_ip = ""
+        self._wexp_logged = None
         self._sun_t = 0.0             # when WIDE was last checked
         self._wide_prev = None
         self._wide_hooked = None
@@ -233,8 +287,6 @@ class SkyTrackController:
         wp = getattr(app, "wide_pane", None)        # Sun rings on WIDE, armed or not
         if wp is not None and self._wide_hooked is not wp:
             self._hook_wide(wp)
-        if self.armed and getattr(app, "_ac_active", False):
-            self.disarm("AutoCollect started")
         if (self.armed and self._paused and not self._manual_active
                 and time.monotonic() - self._manual_t >= SLEW_SETTLE_S):
             self._resume_after_slew()
@@ -270,9 +322,6 @@ class SkyTrackController:
 
     def arm(self) -> None:
         app = self.app
-        if getattr(app, "_ac_active", False):
-            self._log("AutoCollect is running — stop it before arming the watch.", 'err')
-            return
         move = bool(self.move_var.get())
         if move and not self._connected():
             self._log("not connected — connect first, or untick 'Move mount' for a dry run.")
@@ -295,7 +344,7 @@ class SkyTrackController:
             while time.monotonic() < t_wait and time.monotonic() - self._sun_t > 1.0:
                 app.root.update()
                 time.sleep(0.05)
-            if time.monotonic() - self._sun_t > SUN_STALE_S:
+            if SUN_GUARD_ON and time.monotonic() - self._sun_t > SUN_STALE_S:
                 self._unhook_wide()
                 self._log("WIDE feed isn't live — the Sun guard needs it. Not arming.")
                 return
@@ -389,6 +438,41 @@ class SkyTrackController:
             self._wide_frame(frame)
         pane.on_frame = chained
         self._wide_hooked = pane
+        try:
+            self._wexp_ip = self.app.ip_var.get().strip()
+        except Exception:
+            pass
+        if self._wexp_thread is None:
+            self._wexp_thread = threading.Thread(target=self._wexp_loop, daemon=True)
+            self._wexp_thread.start()
+
+    def _wexp_loop(self) -> None:
+        """Read the WIDE auto-exposure index twice a second while the WIDE feed
+        is being checked. Read-only HTTP; a failed read just leaves it stale."""
+        import json
+        import urllib.request
+        while True:
+            if self._wide_hooked is None or not self._wexp_ip:
+                time.sleep(1.0)
+                continue
+            try:
+                req = urllib.request.Request(
+                    f"http://{self._wexp_ip}:{SUN_EXP_PORT}/shootingMode/getParamAndSetting",
+                    data=json.dumps({"modeId": 1}).encode(),
+                    headers={"Content-Type": "application/json"})
+                d = json.load(urllib.request.urlopen(req, timeout=2)).get("data") or {}
+                for cam in d.get("cameraParams") or []:
+                    if cam.get("cameraId") == 1:
+                        e = (cam.get("specialParams") or {}).get("exp") or {}
+                        exp, mode = e.get("currentValue"), e.get("currentMode")
+                        now = time.monotonic()
+                        old = self._wexp[0]
+                        if exp is not None and old is not None and exp < old:
+                            self._wexp_drop_t = now
+                        self._wexp = (exp, mode, now)
+            except Exception:
+                pass
+            time.sleep(0.5)
 
     def _unhook_wide(self) -> None:
         if self._wide_hooked is not None:
@@ -403,18 +487,36 @@ class SkyTrackController:
             return
         self._wide_last_check = now
         try:
-            self._sun = st.find_sun(frame)
+            sun = st.find_sun(frame)
+            self.sun_vetoed = None
+            if sun is not None:
+                exp, mode, t_exp = self._wexp
+                if exposure_rules_out_sun(exp, mode, now - t_exp, now - self._wexp_drop_t):
+                    self.sun_vetoed = exp
+                    if self._wexp_logged is None or now - self._wexp_logged > 30:
+                        self._wexp_logged = now
+                        self._log(f"Bright patch {sun[2]:.0f}° from aim is not the Sun: "
+                                  f"WIDE exposure index {exp} (the Sun forces 0)")
+                    sun = None
+            self.sun_seen = sun                  # for display, guard on or off
+            # Guard off: every check below reads self._sun, so None = no action.
+            self._sun = sun if SUN_GUARD_ON else None
             self._sun_t = now
             if self._sun is not None:
                 self._sun_frame = frame          # evidence if the guard acts on it
             pane = self._wide_hooked
             if pane is not None and hasattr(pane, "sun_marker"):
-                sun = self._sun
-                pane.sun_marker = None if sun is None else (
-                    sun[0], sun[1], now, st.WIDE_HFOV_DEG,
-                    [(SUN_STOP_DEG, (0, 0, 255), f"{SUN_STOP_DEG:.0f} deg MOVE AWAY"),
-                     (SUN_KEEPOUT_DEG, (0, 165, 255), f"{SUN_KEEPOUT_DEG:.0f} deg NO ARMING"),
-                     (SUN_SAFE_DEG, (0, 200, 0), f"{SUN_SAFE_DEG:.0f} deg SAFE")])
+                if sun is None:
+                    pane.sun_marker = None
+                elif SUN_GUARD_ON:
+                    pane.sun_marker = (
+                        sun[0], sun[1], now, st.WIDE_HFOV_DEG,
+                        [(SUN_STOP_DEG, (0, 0, 255), f"{SUN_STOP_DEG:g} deg MOVE AWAY"),
+                         (SUN_KEEPOUT_DEG, (0, 165, 255), f"{SUN_KEEPOUT_DEG:g} deg NO ARMING")])
+                else:
+                    pane.sun_marker = (
+                        sun[0], sun[1], now, st.WIDE_HFOV_DEG,
+                        [(SUN_STOP_DEG, (0, 0, 255), "SUN SAFETY OFF")])
         except Exception:
             pass
 
@@ -434,6 +536,8 @@ class SkyTrackController:
             x, y = int(W / 2 + sun[0] * ppd), int(H / 2 + sun[1] * ppd)
             cv2.circle(img, (x, y), int(0.03 * W), (0, 0, 255), 3)
             cv2.drawMarker(img, (W // 2, H // 2), (0, 255, 0), cv2.MARKER_CROSS, 40, 2)
+            cv2.putText(img, f"WIDE exposure index {self._wexp[0]}", (20, 80),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2, cv2.LINE_AA)
             cv2.putText(img, f"{datetime.now():%H:%M:%S}  {why}", (20, 40),
                         cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2, cv2.LINE_AA)
             d = RUNS_DIR / "sun_guard"
@@ -502,6 +606,8 @@ class SkyTrackController:
     def _sun_check(self, angle: "float | None"):
         """None if OK, else a reason string. `angle` = joystick direction of
         the motion about to be commanded (None = just check proximity)."""
+        if not SUN_GUARD_ON:
+            return None
         if time.monotonic() - self._sun_t > SUN_STALE_S:
             return "WIDE feed lost (Sun position unknown)"
         sun = self._sun
@@ -874,8 +980,6 @@ class SkyTrackController:
             self._log("not connected"); return
         if "HOST" not in app.mode_var.get():
             self._log("mode is not HOST — click HOST first"); return
-        if getattr(app, "_ac_active", False):
-            self._log("AutoCollect is running"); return
         ip = app.ip_var.get().strip()
         if ip:
             app.tele_pane.start(ip)

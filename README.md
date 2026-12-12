@@ -11,7 +11,7 @@ API and reads both of its live video streams over RTSP (TELE and WIDE).
 
 | Launcher | What it does |
 |---|---|
-| `PODS Main.bat` | The main console: scope control (joystick, speed, focus, GOTO, gamepad), live TELE and WIDE video, **AutoCollect** (record, download and run detection in cycles) and **SKY TRACK** (watch, lock and follow). |
+| `PODS Main.bat` | The main console: scope control (joystick, speed, focus, GOTO, gamepad), live TELE and WIDE video, **Safety Management** (Sun Safety on/off and Sun Safe settings), **SKY TRACK** (watch, lock and follow) and Detect File / Folder on saved recordings. |
 | `First-Flight Wizard.bat` | First-run setup: putting the Dwarf in STA mode, finding its IP on the network, and a live connection checklist. PODS Main opens it automatically if it has no remembered IP. |
 | `Clip Vault.bat` | Browse recorded runs and individual detected clips, with thumbnails, tags and playback. |
 | `Video Analyzer.bat` | Forensic single-video player with a motion-vector trail overlay; exports the overlay burned into a new video. |
@@ -68,13 +68,25 @@ rings around it there:
 
 | Ring | Rule |
 |---|---|
-| 5° (red) | If the TELE aim comes this close, PODS ends any track and slews directly away from the Sun until it is 15° clear, then stops and disarms. |
-| 8° (amber) | No arming, and no tracking motion towards the Sun. |
-| 15° (green) | Where the move-away stops. |
+| 4° (red) | If the TELE aim comes this close, PODS ends any track and slews directly away from the Sun until it is 15° clear, then stops and disarms. |
+| 6° (amber) | No arming, and no tracking motion towards the Sun. |
+
+PODS also reads the WIDE camera's live auto-exposure. The real Sun forces it
+to its minimum (index 0); a sunlit white fence measured index 6 (12 Dec 2026).
+A bright patch seen while the exposure is above index 2 is not treated as the
+Sun. If the reading is missing, old, or has just been falling, the patch is
+treated as the Sun.
 
 If the WIDE feed is lost, PODS stops rather than moves. Each time the guard
 acts, it saves the WIDE frame it acted on to `app/TrackRuns/sun_guard/`.
 Ring sizes assume a 45° WIDE field of view, which has not been verified.
+
+The three distances (move away inside, no arming inside, move away until) are
+set in the **Safety Management** card in PODS Main and are remembered. The
+same card has the **Sun Safety** On/Off switch. Off means SKY TRACK does not
+stop, move away or refuse to arm for the Sun; the Sun is still circled in the
+WIDE view, labelled SUN SAFETY OFF. It asks for confirmation, and is always
+On again when PODS starts.
 
 ## Repository layout
 
