@@ -1939,10 +1939,12 @@ class App:
             self._log_ui("⚠ A move is already running — STOP first", 'err'); return
         # Confirm the operator has physically positioned the mount before we drive
         # open-loop into the hard stops.
+        face = wrap360(self._scale(self.cal_hdg_var, 0.0))
         if not messagebox.askokcancel(
                 "AUTO CAL — position the Dwarf",
                 "Before auto-calibration, set the Dwarf so:\n\n"
-                "•  Lens is facing NORTH\n"
+                f"•  Lens is facing {face:.0f}° ({cardinal(face)}) — the heading set\n"
+                "    as 'Dwarf faces'; change it there if the Dwarf faces elsewhere\n"
                 "•  the PAN is in the CENTER position\n"
                 "•  the LENS is aligned with the horizon at 0°\n\n"
                 "Keep the area around the mount clear — it will drive into its "
@@ -1959,14 +1961,15 @@ class App:
         past its stop and parks against it. Open-loop; integration suspended (we
         never call _motion_set here). Returns False if cancelled."""
         import time
-        rate = max(1.0, self._dr_maxslew) * AUTOCAL_SEEK_VECTOR   # effective deg/s
+        seek_vector = min(AUTOCAL_SEEK_VECTOR, getattr(self, "_goto_vmax", AUTOCAL_SEEK_VECTOR))
+        rate = max(1.0, self._dr_maxslew) * seek_vector           # effective deg/s
         dur  = deg / rate
         self.log_q.put(f"→ AUTOCAL {axis_name}: commanding {deg:.0f}° (~{dur:.1f}s) — parks on the stop")
         t0 = time.time(); last = 0.0
         while time.time() - t0 < dur and not self._goto_stop.is_set():
             now = time.time()
             if now - last > 0.35:                     # keepalive — joystick is continuous
-                self.client.send(cmd_joystick(angle, AUTOCAL_SEEK_VECTOR, SPEED_FIELD), "")
+                self.client.send(cmd_joystick(angle, seek_vector, SPEED_FIELD), "")
                 last = now
             self.goto_status_var.set(f"autocal {axis_name} {dur - (now - t0):3.0f}s")
             time.sleep(0.05)
@@ -1979,12 +1982,14 @@ class App:
         hdg_at_zero = wrap360(self._scale(self.cal_hdg_var, 0.0))
         self._motion_clear()
 
-        # 1) Azimuth — drive 170° so it bounces off and parks on the 142° stop
-        if not self._autocal_drive(AUTOCAL_AZ_ANGLE, AUTOCAL_AZ_DRIVE_DEG, "azimuth"):
+        # Slant first (12 Dec 2026): with the tube on the bottom stop it looks at
+        # the ground, so the long azimuth sweep that follows cannot cross the Sun.
+        # 1) Slant — drive 90° down so it parks on the 68°-below-horizon stop
+        if not self._autocal_drive(ANGLE_DOWN, AUTOCAL_ALT_DRIVE_DEG, "slant ↓"):
             self.log_q.put("← AUTOCAL cancelled"); self.goto_status_var.set("idle"); return
 
-        # 2) Slant — drive 90° down so it parks on the 68°-below-horizon stop
-        if not self._autocal_drive(ANGLE_DOWN, AUTOCAL_ALT_DRIVE_DEG, "slant ↓"):
+        # 2) Azimuth — drive 170° so it bounces off and parks on the 142° stop
+        if not self._autocal_drive(AUTOCAL_AZ_ANGLE, AUTOCAL_AZ_DRIVE_DEG, "azimuth"):
             self.log_q.put("← AUTOCAL cancelled"); self.goto_status_var.set("idle"); return
 
         # 3) Both parked — settle pause
@@ -2149,6 +2154,9 @@ class App:
                     break
                 remaining = abs(err)
                 vector = 0.12 if remaining < 6 else 0.30 if remaining < 20 else 0.60
+                # PODS Main caps automatic moves while Sun Safety is on, so the
+                # WIDE Sun check can stop a move before the TELE reaches the Sun.
+                vector = min(vector, getattr(self, "_goto_vmax", 0.60))
                 self._motion_set(angle, vector)
                 self.client.send(cmd_joystick(angle, vector, SPEED_FIELD), "")
                 moving = True

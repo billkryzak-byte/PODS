@@ -11,7 +11,7 @@ API and reads both of its live video streams over RTSP (TELE and WIDE).
 
 | Launcher | What it does |
 |---|---|
-| `PODS Main.bat` | The main console: scope control (joystick, speed, focus, GOTO, gamepad), live TELE and WIDE video, **Safety Management** (Sun Safety on/off and Sun Safe settings), **SKY TRACK** (watch, lock and follow) and Detect File / Folder on saved recordings. |
+| `PODS Main.bat` | The main console: scope control (joystick, speed, focus, GOTO, gamepad), live TELE and WIDE video, **Safety Management** (Sun Safety on/off and Sun Safe settings), **SKY TRACK** (watch, lock and follow) and an activity feed with STOP ALL. Recorded clips open in Clip Vault from the CLIP RUNS button in the top bar. |
 | `First-Flight Wizard.bat` | First-run setup: putting the Dwarf in STA mode, finding its IP on the network, and a live connection checklist. PODS Main opens it automatically if it has no remembered IP. |
 | `Clip Vault.bat` | Browse recorded runs and individual detected clips, with thumbnails, tags and playback. |
 | `Video Analyzer.bat` | Forensic single-video player with a motion-vector trail overlay; exports the overlay burned into a new video. |
@@ -76,6 +76,28 @@ to its minimum (index 0); a sunlit white fence measured index 6 (12 Dec 2026).
 A bright patch seen while the exposure is above index 2 is not treated as the
 Sun. If the reading is missing, old, or has just been falling, the patch is
 treated as the Sun.
+
+Two image tests reject sunlit white walls that also drive the exposure to its
+minimum: the Sun's glare fades with distance from its core (a wall stays flat
+white), and a strip narrower than the Sun's disc is not the Sun.
+
+**Automatic moves** (return to the watch spot, GOTO, HOME, ZENITH, AUTO CAL)
+are capped at a slow speed while the Sun is up, checked ten times a second,
+and stopped if the Sun comes within 10° of the aim. AUTO CAL drives the slant
+down first, so its long azimuth sweep looks at the ground.
+
+**Pointing.** With the site's latitude and longitude set in Safety Management,
+PODS knows where the Sun is. The first unmistakable view of the Sun in WIDE
+anchors the mount's dead-reckoned heading. After that a bright patch more than
+20° from the Sun's position is not treated as the Sun, the return to the watch
+spot is routed to stay 14° from the Sun (or refused if it cannot), and when
+the Sun is more than 3° below the horizon nothing is treated as the Sun and
+automatic moves run at full speed. **SUN CALIBRATE** in Safety Management sets
+the mount's true heading and slant from the Sun: aim so the Sun is in the WIDE
+view (outside the red ring), let the mount stop, and press it. **Dwarf faces** (same card) is the compass bearing the
+Dwarf points at with its pan centred, so it does not have to face north; it is
+remembered and AUTO CAL uses it. PODS starts AUTO CAL after each connect,
+and SKY TRACK will not arm with Move mount until pointing is calibrated.
 
 If the WIDE feed is lost, PODS stops rather than moves. Each time the guard
 acts, it saves the WIDE frame it acted on to `app/TrackRuns/sun_guard/`.

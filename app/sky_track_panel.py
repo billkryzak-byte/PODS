@@ -50,6 +50,7 @@ import cv2
 import dcnt
 import pods_theme as pt
 from engine import sky_tracker as st
+from engine import sun_ephem
 
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "sky_track_config.json"
@@ -85,6 +86,14 @@ SUN_GUARD_ON = True      # Safety Management switch (PODS Main). Off = the Sun i
 SUN_ESCAPE_VECTOR = 0.25 # joystick throttle for that move (~6°/s on the sky)
 SUN_ESCAPE_MAX_S = 10.0  # give up (stop) if it has not got clear by then
 SUN_CHECK_S = 0.5        # how often a WIDE frame is checked
+# Automatic moves (return to the watch spot, GOTO, HOME, ZENITH, AUTOCAL). On
+# 12 Dec 2026 a return slewed the TELE straight across the Sun: it ran at
+# vector 0.6 (~18 deg/s) and the Sun was only looked for twice a second, inside
+# SUN_STOP_DEG. Now: capped speed, a check every 0.1 s, and a stop this far out.
+# At 0.2 (~6 deg/s) the ~0.8 s from Sun-in-frame to mount-stopped is ~5 deg.
+SUN_AUTO_STOP_DEG = 10.0
+SUN_AUTO_VECTOR = 0.2
+SUN_FAST_CHECK_S = 0.1
 SUN_STALE_S = 3.0        # WIDE older than this = Sun position unknown
 # WIDE auto-exposure check (12 Dec 2026). The Dwarf reports the WIDE camera's
 # live auto-exposure index over its read-only HTTP port. Measured that morning:
@@ -94,7 +103,12 @@ SUN_STALE_S = 3.0        # WIDE older than this = Sun position unknown
 # SUN_EXP_MAX. Anything unknown counts as "could be the Sun".
 SUN_EXP_MAX = 2          # exposure index above this = not the Sun
 SUN_EXP_STALE_S = 3.0    # reading older than this = unknown
-SUN_EXP_SETTLE_S = 3.0   # index fell this recently = still adjusting, unknown
+SUN_EXP_SETTLE_S = 3.0   # index fell fast this recently = still adjusting, unknown
+SUN_EXP_FALL = 9         # "fell fast" = down by this much within SUN_EXP_SETTLE_S.
+                         # The index wanders by 3-6 on a steady scene (12, 15, 12 on
+                         # a house wall, 12 Dec 2026); counting every dip as a fall
+                         # switched the check off and the rings flickered back on.
+                         # Swinging onto the real Sun it fell 27 -> 9 -> 0 in 2 s.
 SUN_EXP_PORT = 8082
 
 
@@ -107,6 +121,21 @@ def exposure_rules_out_sun(exp, mode, age_s: float, since_drop_s: float) -> bool
     if age_s > SUN_EXP_STALE_S or since_drop_s < SUN_EXP_SETTLE_S:
         return False
     return exp > SUN_EXP_MAX
+
+
+# Pointing check (12 Dec 2026). With the site's latitude/longitude PODS knows
+# where the Sun is in the sky. The mount's dead-reckoned heading is anchored
+# each time the Sun is seen unmistakably (minimum exposure and a big clipped
+# core: the real Sun's bloom measured 31-48 px inscribed radius and 1.5-7 % of
+# the frame; walls that got through the image tests were <= 12 px). After
+# that, a bright patch far from where the Sun must be is not the Sun, and
+# automatic moves are routed around the Sun's known position.
+SUN_ANCHOR_RIN_PX = 25.0     # inscribed radius of the clipped core, at 480 px
+SUN_ANCHOR_AREA = 0.01       # ...and its share of the frame
+SUN_ANCHOR_MAX_AGE_S = 3 * 3600.0
+SUN_POINTING_TOL_DEG = 20.0  # patch further than this from the Sun's position = not the Sun
+SUN_BELOW_HORIZON_DEG = -3.0 # Sun lower than this: nothing in view can be the Sun
+SUN_PATH_CLEAR_DEG = 14.0    # planned moves stay this far from the Sun's position
 
 
 SUN_LIMITS = {"stop": (2.0, 20.0), "keepout": (2.0, 30.0), "safe": (5.0, 40.0)}
@@ -164,9 +193,21 @@ class SkyTrackController:
         self.locks = 0
         self._sun = None              # (dx_deg, dy_deg, dist_deg) in WIDE, or None
         self.sun_seen = None          # same, but also set while the guard is off
+        self.site = None              # (lat, lon) or None — set from Safety Management
+        self._anchor = None           # (az_off, alt_off, monotonic t): true aim = dead reckoning + this
+        self.sun_veto_why = ""
+        self._sighting = None         # last unmistakable Sun: (dx, dy, monotonic t)
+        self._suncal_busy = False
+        self.suncal_result = None
+        self._auto_active = False     # an automatic move is running
+        self._auto_tripped = False    # ...and the Sun guard stopped it
+        self._auto_hooked = False     # WIDE was hooked just for that move
+        self._auto_warned = False
+        threading.Thread(target=self._auto_guard_loop, daemon=True).start()
         self.sun_vetoed = None        # WIDE exposure index that ruled a bright patch out
         self._wexp = (None, None, -1e9)   # WIDE (exposure index, mode, time read)
-        self._wexp_drop_t = -1e9          # when the index last fell
+        self._wexp_drop_t = -1e9          # when the index last fell fast
+        self._wexp_hist = deque()         # (time, index) over the last few seconds
         self._wexp_thread = None
         self._wexp_ip = ""
         self._wexp_logged = None
@@ -329,6 +370,10 @@ class SkyTrackController:
         if move and "HOST" not in app.mode_var.get():
             self._log("mode is not HOST — the motors won't move. Click HOST first.")
             return
+        if move and not getattr(app, "_calibrated", False):
+            self._log("Pointing isn't calibrated — run AUTO CAL first (PODS offers it "
+                      "after connecting; it is also in ADVANCED). Not arming.", 'err')
+            return
         pane = app.tele_pane
         ip = app.ip_var.get().strip()
         if ip:
@@ -466,9 +511,13 @@ class SkyTrackController:
                         e = (cam.get("specialParams") or {}).get("exp") or {}
                         exp, mode = e.get("currentValue"), e.get("currentMode")
                         now = time.monotonic()
-                        old = self._wexp[0]
-                        if exp is not None and old is not None and exp < old:
-                            self._wexp_drop_t = now
+                        if exp is not None:
+                            h = self._wexp_hist
+                            h.append((now, exp))
+                            while h and now - h[0][0] > SUN_EXP_SETTLE_S:
+                                h.popleft()
+                            if max(v for _t, v in h) - exp >= SUN_EXP_FALL:
+                                self._wexp_drop_t = now
                         self._wexp = (exp, mode, now)
             except Exception:
                 pass
@@ -483,12 +532,14 @@ class SkyTrackController:
     def _wide_frame(self, frame) -> None:
         """Runs on the WIDE reader thread; cheap (480 px), throttled."""
         now = time.monotonic()
-        if now - self._wide_last_check < SUN_CHECK_S:
+        if now - self._wide_last_check < (SUN_FAST_CHECK_S if self._auto_active else SUN_CHECK_S):
             return
         self._wide_last_check = now
         try:
-            sun = st.find_sun(frame)
+            info = {}
+            sun = st.find_sun(frame, info=info)
             self.sun_vetoed = None
+            self.sun_veto_why = ""
             if sun is not None:
                 exp, mode, t_exp = self._wexp
                 if exposure_rules_out_sun(exp, mode, now - t_exp, now - self._wexp_drop_t):
@@ -497,7 +548,10 @@ class SkyTrackController:
                         self._wexp_logged = now
                         self._log(f"Bright patch {sun[2]:.0f}° from aim is not the Sun: "
                                   f"WIDE exposure index {exp} (the Sun forces 0)")
+                    self.sun_veto_why = f"WIDE exposure {exp}, the Sun reads 0"
                     sun = None
+            if sun is not None and self.site is not None:
+                sun = self._pointing_check(sun, info, now)
             self.sun_seen = sun                  # for display, guard on or off
             # Guard off: every check below reads self._sun, so None = no action.
             self._sun = sun if SUN_GUARD_ON else None
@@ -519,6 +573,206 @@ class SkyTrackController:
                         [(SUN_STOP_DEG, (0, 0, 255), "SUN SAFETY OFF")])
         except Exception:
             pass
+
+    # ── pointing: where the Sun is, and where the mount is aimed ─────────
+    def sun_now(self):
+        """(az, alt) of the Sun from the clock and the site, or None."""
+        if self.site is None:
+            return None
+        return sun_ephem.sun_position(self.site[0], self.site[1])
+
+    def anchor_age(self):
+        a = self._anchor
+        return None if a is None else time.monotonic() - a[2]
+
+    def aim_true(self):
+        """True (az, alt) of the TELE aim: dead reckoning + the Sun anchor.
+        None until the Sun has anchored it (or the anchor is too old)."""
+        a = self._anchor
+        if a is None or time.monotonic() - a[2] > SUN_ANCHOR_MAX_AGE_S:
+            return None
+        h, s = self.app._dr_now()
+        return (h + a[0]) % 360.0, s + a[1]
+
+    def _pointing_check(self, sun, info, now):
+        """Runs on the WIDE thread for each detected 'Sun'. Anchors the heading
+        on an unmistakable Sun; otherwise rejects a patch that is not where the
+        Sun is. Returns the detection, or None when rejected."""
+        saz, salt = self.sun_now()
+        dx, dy, dist = sun
+        exp, mode, t_exp = self._wexp
+        exp_min = (exp is not None and mode == 0 and exp <= SUN_EXP_MAX
+                   and now - t_exp <= SUN_EXP_STALE_S)
+        unmistakable = (exp_min and salt > 0.0
+                        and info.get("rin_px", 0.0) >= SUN_ANCHOR_RIN_PX
+                        and info.get("area_frac", 0.0) >= SUN_ANCHOR_AREA)
+        if unmistakable:
+            self._sighting = (dx, dy, now)
+            aaz, aalt = sun_ephem.aim_from_sighting(saz, salt, dx, dy)
+            h, s = self.app._dr_now()
+            new = (sun_ephem.wrap180(aaz - h), aalt - s, now)
+            old = self._anchor
+            if old is None or abs(sun_ephem.wrap180(new[0] - old[0])) > 3.0 or abs(new[1] - old[1]) > 3.0:
+                self._log(f"Pointing anchored on the Sun (az {saz:.0f}°, alt {salt:.0f}°): "
+                          f"heading correction {new[0]:+.0f}°, slant correction {new[1]:+.0f}°")
+            self._anchor = new
+            return sun
+        why = None
+        if salt < SUN_BELOW_HORIZON_DEG:
+            why = f"the Sun is {-salt:.0f}° below the horizon"
+        else:
+            aim = self.aim_true()
+            if aim is not None:
+                caz, calt = sun_ephem.offset_to_direction(aim[0], aim[1], dx, dy)
+                sep = sun_ephem.separation(caz, calt, saz, salt)
+                if sep > SUN_POINTING_TOL_DEG:
+                    why = f"it is {sep:.0f}° from where the Sun is"
+        if why is None:
+            return sun
+        self.sun_vetoed = -1
+        self.sun_veto_why = why
+        if self._wexp_logged is None or now - self._wexp_logged > 30:
+            self._wexp_logged = now
+            self._log(f"Bright patch {dist:.0f}° from aim is not the Sun: {why}")
+        return None
+
+    def sun_calibrate(self, done=None) -> None:
+        """SUN CALIBRATE button: set the mount's heading and slant from the Sun.
+        The Sun's direction is known from the clock and the site; where it sits
+        in the WIDE view then gives the true direction of the aim. Needs the
+        Sun clearly in the WIDE view and the mount standing still. `done(ok,
+        text)` is called on the Tk thread with the outcome."""
+        app = self.app
+
+        def finish(ok, text):
+            self._suncal_busy = False
+            self._log(text, 'info' if ok else 'err')
+            self.suncal_result = (ok, text)      # the Safety card polls this
+
+        if self._suncal_busy:
+            return
+        if self.site is None:
+            return finish(False, "Sun calibration: set the site (latitude, longitude) first.")
+        sp = self.sun_now()
+        if sp[1] < 3.0:
+            return finish(False, f"Sun calibration: the Sun is {sp[1]:.0f}° above the horizon — "
+                                 "too low or down. Use AUTO CAL.")
+        if getattr(app, "wide_pane", None) is None:
+            return finish(False, "Sun calibration: no WIDE view.")
+        self._suncal_busy = True
+        hooked_here = False
+        if self._wide_hooked is None:
+            self._hook_wide(app.wide_pane)
+            hooked_here = True
+        t_start = time.monotonic()
+
+        def run():
+            try:
+                got = None
+                while time.monotonic() - t_start < 5.0:
+                    s = self._sighting
+                    if s is not None and s[2] > t_start + 0.6:   # a sighting taken after the press
+                        got = s
+                        break
+                    time.sleep(0.1)
+                if got is None:
+                    why = ("the WIDE feed isn't live" if time.monotonic() - self._sun_t > 2.0
+                           else "the Sun isn't clearly in the WIDE view")
+                    return finish(False, f"Sun calibration failed: {why}. Aim so the Sun is "
+                                         "inside the WIDE picture but outside the red ring.")
+                if getattr(app, "_mv_active", False):
+                    return finish(False, "Sun calibration failed: the mount is moving. "
+                                         "Let it stop, then press again.")
+                dx, dy, _t = got
+                saz, salt = self.sun_now()
+                aaz, aalt = sun_ephem.aim_from_sighting(saz, salt, dx, dy)
+                if not -60.0 <= aalt <= 88.0:
+                    return finish(False, f"Sun calibration failed: computed slant {aalt:.0f}° "
+                                         "is outside the mount's range.")
+                with app._dr_lock:
+                    app._dr_integrate_locked(time.monotonic())
+                    old_h, old_s = app._heading_slant_locked()
+                    app._cal_heading = (aaz - app._mech_az) % 360.0
+                    app._cal_slant = aalt - app._mech_alt
+                    app._mv_last_t = None
+                app._calibrated = True
+                self._anchor = (0.0, 0.0, time.monotonic())
+                finish(True, f"Sun calibration done: the TELE aim is bearing {aaz:.1f}° "
+                             f"({dcnt.cardinal(aaz)}, true), slant {aalt:+.1f}°. "
+                             f"Was {old_h:.1f}° / {old_s:+.1f}°. Sun at bearing {saz:.1f}°, "
+                             f"{salt:.1f}° up, seen {math.hypot(dx, dy):.1f}° from the aim.")
+            except Exception as e:
+                finish(False, f"Sun calibration failed: {e!r}")
+            finally:
+                if hooked_here and not self.armed and not self._auto_active:
+                    self._unhook_wide()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def plan_move(self, tgt_maz: float, tgt_malt: float):
+        """Corners (mech az, mech alt) for an automatic move that keeps
+        SUN_PATH_CLEAR_DEG from the Sun's known position.
+        Returns ("direct", None) when the Sun's position is not known or it is
+        down; ("path", corners); or ("blocked", separation)."""
+        aim = self.aim_true()
+        sp = self.sun_now()
+        if not SUN_GUARD_ON or sp is None or sp[1] < SUN_BELOW_HORIZON_DEG or aim is None:
+            return "direct", None
+        app = self.app
+        maz, malt = app._mech_now()
+        h, s = app._dr_now()
+        a = self._anchor
+        # the Sun in the mount's own continuous (mech az, true alt) frame
+        sun_maz = maz + sun_ephem.wrap180((sp[0] - a[0]) - h)
+        k = (s + a[1]) - malt                      # true alt = mech alt + k
+        path, sep = sun_ephem.plan_path((maz, malt + k), (tgt_maz, tgt_malt + k),
+                                        sun_maz, sp[1], SUN_PATH_CLEAR_DEG)
+        if path is None:
+            return "blocked", sep
+        return "path", [(pa, ph - k) for pa, ph in path[1:]]
+
+    def _auto_guard_loop(self) -> None:
+        """Watch every automatic move (dcnt's GOTO/HOME/ZENITH/AUTOCAL thread and
+        SKY TRACK's own return) and stop it if the Sun comes within
+        SUN_AUTO_STOP_DEG of the aim. Runs for the life of the app."""
+        while True:
+            time.sleep(0.05)
+            try:
+                app = self.app
+                g = getattr(app, "_goto_thread", None)
+                active = SUN_GUARD_ON and ((g is not None and g.is_alive()) or self._returning)
+                if active and not self._auto_active:
+                    self._auto_tripped = False
+                    self._auto_warned = False
+                    self._auto_t0 = time.monotonic()
+                    if self._wide_hooked is None and getattr(app, "wide_pane", None) is not None:
+                        self._hook_wide(app.wide_pane)
+                        self._auto_hooked = True
+                    self._auto_active = True
+                elif not active and self._auto_active:
+                    self._auto_active = False
+                    if self._auto_hooked and not self.armed:
+                        self._unhook_wide()
+                    self._auto_hooked = False
+                if not active or self._auto_tripped:
+                    continue
+                now = time.monotonic()
+                if now - self._sun_t > 1.5:
+                    if not self._auto_warned and now - self._auto_t0 > 1.5:
+                        self._auto_warned = True
+                        self._log("WIDE feed isn't live — the Sun is NOT being watched "
+                                  "during this move", 'err')
+                    continue
+                sun = self._sun
+                if sun is not None and sun[2] < SUN_AUTO_STOP_DEG:
+                    self._auto_tripped = True
+                    app._goto_stop.set()
+                    self._send_stop()
+                    self._save_sun_evidence(f"automatic move stopped: Sun {sun[2]:.0f} deg from aim")
+                    self._log(f"SUN GUARD: automatic move stopped — Sun {sun[2]:.0f}° from the "
+                              f"TELE aim (limit {SUN_AUTO_STOP_DEG:g}° while moving)", 'err')
+            except Exception:
+                pass
 
     def _save_sun_evidence(self, why: str) -> None:
         """Save the WIDE frame the Sun guard acted on, with the detected 'Sun'
@@ -867,16 +1121,33 @@ class SkyTrackController:
         try:
             app._goto_stop.clear()
             maz, malt = self._watch_mech
-            g = threading.Thread(target=app._goto_run, args=(maz, malt, "SKY TRACK RETURN"),
-                                 daemon=True)
+            kind, plan = self.plan_move(maz, malt)
+            if kind == "blocked":
+                self._log(f"SUN GUARD: no return path clears the Sun (closest {plan:.0f}°) — "
+                          "staying here", 'err')
+                aborted = True
+                self._returning = False
+                self.app.root.after(0, self.disarm, "return path blocked by the Sun")
+                return
+            corners = plan if kind == "path" else [(maz, malt)]
+            if kind == "path" and len(corners) > 2:
+                self._log("return path routed around the Sun")
+
+            def run_path():
+                for i, (pa, ph) in enumerate(corners):
+                    if app._goto_stop.is_set():
+                        break
+                    app._goto_run(pa, ph, "SKY TRACK RETURN" if i == len(corners) - 1
+                                  else "SKY TRACK RETURN (leg)")
+            g = threading.Thread(target=run_path, daemon=True)
             g.start()
             while g.is_alive():
                 sun = self._sun
-                if sun is not None and sun[2] < SUN_STOP_DEG:
+                if self._auto_tripped or (sun is not None and sun[2] < SUN_STOP_DEG):
                     app._goto_stop.set()
                     g.join(timeout=2.0)
                     self._send_stop()
-                    self._log(f"SUN GUARD: Sun {sun[2]:.0f}° from aim during return — "
+                    self._log("SUN GUARD: Sun in the way of the return — "
                               "stopped; moving away")
                     aborted = True
                     self._returning = False

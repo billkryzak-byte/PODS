@@ -151,6 +151,28 @@ class PodsMainApp(do.CombinedApp):
         self.root.after(5000, self._pm_force_white_balance)
         self.root.after(6500, self._pm_apply_filter)
         self.root.after(7000, self._pm_apply_image)
+        self._pm_autocal_tries = 0
+        self.root.after(9000, self._pm_startup_autocal)
+
+    def _pm_startup_autocal(self) -> None:
+        """After every connect: if pointing has not been calibrated this
+        session, start AUTO CAL (it asks the operator to confirm the mount is
+        positioned before it moves). SKY TRACK will not arm with 'Move mount'
+        until pointing is calibrated."""
+        if getattr(self, "_calibrated", False):
+            return
+        if not (self.client and self.client.connected):
+            return
+        if "HOST" not in self.mode_var.get():
+            self._pm_autocal_tries += 1
+            if self._pm_autocal_tries <= 15:
+                self.root.after(2000, self._pm_startup_autocal)
+            else:
+                self._log_ui("Pointing not calibrated: never got HOST. Click HOST, "
+                             "then AUTO CAL in ADVANCED.", 'err')
+            return
+        self._log_ui("Pointing is not calibrated — starting AUTO CAL", 'info')
+        self._pointing_autocal()
 
     def _log_ui(self, msg, tag=None):
         """Also keep every Dwarf log line in app/logs/pods_<start>.log, with a
@@ -324,28 +346,11 @@ class PodsMainApp(do.CombinedApp):
     def __init__(self, root: tk.Tk):
         self._session_start_mono = time.monotonic()
         self._session_start_wall = datetime.now()
-        self._ai_labeled_count = 0
-        self._ai_label_running = False
-        self._export_running = False
-        self._pm_detect_running = False
-        self._pm_detect_stop = threading.Event()
-        self._pm_detect_file_idx = 0
-        self._pm_detect_file_total = 0
-        self._pm_last_progress_feed = 0.0
-        self._feed_seen: set[str] = set()
-        self._last_thumb_path: "Path | None" = None
-        self._thumb_photo = None  # keep a reference so Tk doesn't GC it
-
         super().__init__(root)
         self.root.title("PODS  ·  ProPixel Optical Detection System")
 
-        # do.CombinedApp.__init__ auto-adds a "📁 CLIP RUNS" shortcut to the
-        # top bar right after Zone B is built (it does the same for do.py's
-        # own screen) — removed here per feedback; VIEW CLIPS in the right
-        # rail already covers this.
-        for w in self._top_bar.winfo_children():
-            if isinstance(w, tk.Button) and "CLIP RUNS" in w.cget("text"):
-                w.destroy()
+        # The top-bar "CLIP RUNS" shortcut that do.CombinedApp adds is kept: with
+        # the ACTIONS card gone (12 Dec 2026) it is the way into Clip Vault.
 
         # Locked decision (Section 12): focus default 570, not do.py's 575.
         self._focus_autoset_target = 570
@@ -363,7 +368,6 @@ class PodsMainApp(do.CombinedApp):
             _off()
         self._js.on_motion, self._js.on_motion_stop = _gp_motion, _gp_stop
 
-        self._pm_wire_activity_feed()
         self._pm_refresh_loop()
         self._pm_gamepad_rescan_loop()
 
@@ -498,14 +502,15 @@ class PodsMainApp(do.CombinedApp):
         tk.Label(j, textvariable=self._js_debug_var, font=pt.FS, fg='#0ea5e9', bg=pt.PANEL,
                 anchor='w').pack(fill='x', padx=8, pady=(0, 4))
 
-        # ── FOCUS: +/- around an editable numeric readout, default 570 ──
+        # ── FOCUS: -1 -5 [readout] +5 +1 step buttons, default 570 ──
         f = panel("FOCUS")
         fr = tk.Frame(f, bg=pt.PANEL); fr.pack(pady=4)
-        bm = tk.Button(fr, text=" − ", font=('Consolas', 14, 'bold'), bg=pt.BTNBG, fg=pt.TXTBR,
-                      relief='flat', activebackground=dcnt.ACCENT, cursor='hand2')
-        bm.pack(side='left', padx=2)
-        bm.bind('<ButtonPress-1>', lambda e: self._focus_hold_start(dcnt.FOCUS_NEAR))
-        bm.bind('<ButtonRelease-1>', lambda e: self._focus_hold_stop())
+        def step_btn(n):
+            tk.Button(fr, text=f"{n:+d}", font=('Consolas', 12, 'bold'), width=3,
+                      bg=pt.BTNBG, fg=pt.TXTBR, relief='flat',
+                      activebackground=dcnt.ACCENT, cursor='hand2',
+                      command=lambda: self._pm_focus_step(n)).pack(side='left', padx=2)
+        step_btn(-1); step_btn(-5)
         self._focus_goto_entry = tk.Entry(
             fr, font=pt.F_HUD, width=6, justify='center', bg=pt.BTNBG, fg=pt.TXTBR,
             insertbackground=pt.TXTBR, relief='flat', bd=3)
@@ -513,12 +518,8 @@ class PodsMainApp(do.CombinedApp):
         self._focus_goto_entry.pack(side='left', padx=6)
         self._focus_goto_entry.bind('<Return>', lambda e: self._focus_goto())
         self._focus_goto_entry.bind('<FocusIn>', self._pm_focus_entry_prefill)
-        bp = tk.Button(fr, text=" + ", font=('Consolas', 14, 'bold'), bg=pt.BTNBG, fg=pt.TXTBR,
-                      relief='flat', activebackground=dcnt.ACCENT, cursor='hand2')
-        bp.pack(side='left', padx=2)
-        bp.bind('<ButtonPress-1>', lambda e: self._focus_hold_start(dcnt.FOCUS_FAR))
-        bp.bind('<ButtonRelease-1>', lambda e: self._focus_hold_stop())
-        tk.Label(f, text="hold ± to move · Enter to set position · no AutoFocus",
+        step_btn(+5); step_btn(+1)
+        tk.Label(f, text="buttons step the focus · Enter to set position · no AutoFocus",
                 font=pt.FS, fg='#334155', bg=pt.PANEL, wraplength=270,
                 justify='center').pack(pady=(0, 4))
 
@@ -770,6 +771,26 @@ class PodsMainApp(do.CombinedApp):
             self._js_connected_name = None
             self._js_status_var.set("No joysticks found — pair BT gamepad then click 🔍 SCAN")
 
+    def _pm_focus_step(self, n: int) -> None:
+        """Move the focus by n steps from where it is now."""
+        if not (self.client and self.client.connected):
+            self._log_ui("⚠ Not connected", 'err'); return
+        cur = self._focus_cur()
+        if cur is None:
+            # no position reported yet: send the single steps blind
+            direction = dcnt.FOCUS_FAR if n > 0 else dcnt.FOCUS_NEAR
+
+            def blind():
+                for _ in range(abs(n)):
+                    self.client.send(dcnt.cmd_focus_single_step(direction), "")
+                    time.sleep(0.08)
+            self._log_ui(f"→ FOCUS {n:+d} (position not reported yet)", 'tx')
+            threading.Thread(target=blind, daemon=True).start()
+            return
+        self._log_ui(f"→ FOCUS {n:+d}: {cur} → {cur + n}", 'tx')
+        threading.Thread(target=self._focus_seek_run, args=(cur, cur + n),
+                         daemon=True).start()
+
     def _pm_focus_entry_prefill(self, _event=None) -> None:
         cur = self._focus_cur()
         if cur is not None:
@@ -853,7 +874,6 @@ class PodsMainApp(do.CombinedApp):
         self._skytrack = sky_track_panel.SkyTrackController(self)
         self._skytrack.build_card(body)
         self._build_activity_panel(body)
-        self._build_tonight_card(body)
 
         # do.CombinedApp._build_download_analyze_block does double duty: as
         # well as the (removed, per feedback) manual DOWNLOAD & ANALYZE
@@ -869,7 +889,6 @@ class PodsMainApp(do.CombinedApp):
         # keeps that state correct without showing the manual controls.
         self._build_download_analyze_block(tk.Frame(body))
 
-        self._build_action_dock(body)
 
     # ------------------------------------------------------------------
     # Detection state (was the AutoCollect Mission panel, removed 12 Dec 2026)
@@ -934,6 +953,12 @@ class PodsMainApp(do.CombinedApp):
         self._ac_toptracks_var = tk.StringVar(value="")
         self._ac_det_var = tk.StringVar(value="")
         self._ac_stats_var = tk.StringVar(value="")
+        self._ac_detect_status_var = tk.StringVar(value="Standby")
+        self._ac_detect_status_lbl = tk.Label(hid)
+        self._ac_detect_bar = do.CanvasProgressBar(hid, height=1, fill=pt.GREEN)
+        self._ac_export_status_var = tk.StringVar(value="Standby")
+        self._ac_export_status_lbl = tk.Label(hid)
+        self._ac_export_bar = do.CanvasProgressBar(hid, height=1, fill=pt.PURPLE)
 
     # AutoCollect is gone: nothing in PODS Main can start a mission.
     def _ac_start(self):
@@ -1009,6 +1034,69 @@ class PodsMainApp(do.CombinedApp):
             self._sun_val_lbls[key] = lbl
             self._sun_step_btns += [bm, bp]
 
+        tk.Label(card, text="SITE  (lets PODS work out where the Sun is)",
+                 font=pt.FSB, fg=pt.TXT, bg=pt.PANEL, anchor='w').pack(
+            fill='x', padx=10, pady=(6, 2))
+        srow = tk.Frame(card, bg=pt.PANEL); srow.pack(fill='x', padx=10, pady=1)
+        self._site_lat_var = tk.StringVar(value="" if cfg.get("site_lat") is None else str(cfg.get("site_lat")))
+        self._site_lon_var = tk.StringVar(value="" if cfg.get("site_lon") is None else str(cfg.get("site_lon")))
+        for label, var in (("Lat", self._site_lat_var), ("Lon", self._site_lon_var)):
+            tk.Label(srow, text=label, font=pt.FL, fg=pt.TXT, bg=pt.PANEL).pack(side='left')
+            tk.Entry(srow, textvariable=var, font=pt.FL, width=10, bg=pt.BTNBG,
+                     fg=pt.TXTBR, insertbackground=pt.TXTBR, relief='flat',
+                     bd=3).pack(side='left', padx=(4, 10))
+        tk.Button(srow, text="SET", font=pt.FSB, bg=pt.BTNBG, fg=pt.CYAN,
+                  relief='flat', cursor='hand2', padx=8,
+                  command=self._pm_set_site).pack(side='left')
+        tk.Label(card, text="Decimal degrees. North and east are positive, so the "
+                            "Americas have a negative longitude.",
+                 font=pt.FS, fg=pt.DISABLED_FG, bg=pt.PANEL, anchor='w',
+                 wraplength=430, justify='left').pack(fill='x', padx=10)
+        # Which way the Dwarf faces with its pan centred. Remembered; it is the
+        # heading AUTO CAL and the manual Calibrate use (dcnt's cal_hdg_var).
+        frow = tk.Frame(card, bg=pt.PANEL); frow.pack(fill='x', padx=10, pady=(6, 0))
+        tk.Label(frow, text="Dwarf faces", font=pt.FL, fg=pt.TXT, bg=pt.PANEL).pack(side='left')
+        try:
+            face0 = float(cfg.get("facing_deg", 0.0)) % 360.0
+        except (TypeError, ValueError):
+            face0 = 0.0
+        self.cal_hdg_var.set(f"{face0:g}")
+        self._facing_var = tk.StringVar(value=f"{face0:g}")
+        tk.Entry(frow, textvariable=self._facing_var, font=pt.FL, width=6, bg=pt.BTNBG,
+                 fg=pt.TXTBR, insertbackground=pt.TXTBR, relief='flat', bd=3,
+                 justify='center').pack(side='left', padx=(6, 2))
+        tk.Label(frow, text="°", font=pt.FL, fg=pt.TXT, bg=pt.PANEL).pack(side='left')
+        tk.Button(frow, text="SET", font=pt.FSB, bg=pt.BTNBG, fg=pt.CYAN,
+                  relief='flat', cursor='hand2', padx=8,
+                  command=self._pm_set_facing).pack(side='left', padx=(8, 0))
+        self._facing_note_var = tk.StringVar(
+            value=f"{face0:g}° ({dcnt.cardinal(face0)}), compass bearing with the pan centred")
+        tk.Label(card, textvariable=self._facing_note_var, font=pt.FS, fg=pt.DISABLED_FG,
+                 bg=pt.PANEL, anchor='w', wraplength=430, justify='left').pack(
+            fill='x', padx=10)
+        crow = tk.Frame(card, bg=pt.PANEL); crow.pack(fill='x', padx=10, pady=(4, 0))
+        self._suncal_btn = tk.Button(
+            crow, text="☀ SUN CALIBRATE", font=pt.FSB, bg=pt.BTNBG, fg=pt.AMBER,
+            relief='flat', cursor='hand2', padx=8, pady=2, command=self._pm_sun_calibrate)
+        self._suncal_btn.pack(side='left')
+        tk.Label(crow, text="sets heading and slant from the Sun", font=pt.FS,
+                 fg=pt.DISABLED_FG, bg=pt.PANEL).pack(side='left', padx=(8, 0))
+        self._suncal_var = tk.StringVar(value="")
+        self._suncal_lbl = tk.Label(card, textvariable=self._suncal_var, font=pt.FS,
+                                    fg=pt.TXT, bg=pt.PANEL, anchor='w', wraplength=430,
+                                    justify='left')
+        self._suncal_lbl.pack(fill='x', padx=10)
+        self._sun_pos_var = tk.StringVar(value="")
+        tk.Label(card, textvariable=self._sun_pos_var, font=pt.FS, fg=pt.TXT,
+                 bg=pt.PANEL, anchor='w', wraplength=430, justify='left').pack(
+            fill='x', padx=10, pady=(2, 0))
+        self._pm_site = None
+        try:
+            if cfg.get("site_lat") is not None and cfg.get("site_lon") is not None:
+                self._pm_site = (float(cfg["site_lat"]), float(cfg["site_lon"]))
+        except (TypeError, ValueError):
+            self._pm_site = None
+
         self._sun_note_var = tk.StringVar(value="")
         self._sun_note_lbl = tk.Label(
             card, textvariable=self._sun_note_var, font=pt.FS, fg=pt.TXT,
@@ -1018,6 +1106,78 @@ class PodsMainApp(do.CombinedApp):
         tk.Label(card, textvariable=self._sun_now_var, font=pt.FS, fg=pt.TXT,
                  bg=pt.PANEL, anchor='w').pack(fill='x', padx=10, pady=(0, 8))
         self._pm_sun_refresh()
+
+    def _pm_set_site(self) -> None:
+        try:
+            lat = float(self._site_lat_var.get()); lon = float(self._site_lon_var.get())
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Site", "Latitude must be -90 to 90 and longitude "
+                                         "-180 to 180, in decimal degrees.")
+            return
+        from engine import sun_ephem
+        az, alt = sun_ephem.sun_position(lat, lon)
+        where = (f"{alt:.0f}° above the horizon, bearing {az:.0f}° ({dcnt.cardinal(az)})"
+                 if alt > 0 else f"{-alt:.0f}° below the horizon")
+        if not messagebox.askyesno(
+                "Site", f"For latitude {lat:g}, longitude {lon:g} the Sun is right now "
+                        f"{where}.\n\nDoes that match what you see? A wrong location "
+                        "would make PODS look for the Sun in the wrong place.",
+                default='no'):
+            return
+        cfg = load_config(); cfg["site_lat"] = lat; cfg["site_lon"] = lon; save_config(cfg)
+        self._pm_site = (lat, lon)
+        stc = getattr(self, "_skytrack", None)
+        if stc is not None:
+            stc.site = self._pm_site
+            stc._anchor = None
+        self._log_ui(f"Site set: lat {lat:g}, lon {lon:g}", 'info')
+
+    def _pm_set_facing(self) -> None:
+        """'Dwarf faces X': the compass bearing the Dwarf points at with its pan
+        centred. Saved, used by AUTO CAL, and applied now. If pointing has not
+        been calibrated yet this session, the Dwarf is taken to be at its pan
+        centre and level, so SKY TRACK can arm without AUTO CAL."""
+        try:
+            face = float(self._facing_var.get()) % 360.0
+        except ValueError:
+            messagebox.showerror("Dwarf faces", "Enter a compass bearing, 0 to 360.")
+            return
+        cfg = load_config(); cfg["facing_deg"] = face; save_config(cfg)
+        self.cal_hdg_var.set(f"{face:g}")
+        first = not getattr(self, "_calibrated", False)
+        with self._dr_lock:
+            self._dr_integrate_locked(time.monotonic())
+            if first:
+                self._mech_az = 0.0
+                self._mech_alt = 0.0
+                self._cal_slant = 0.0
+            self._cal_heading = face
+            self._mv_last_t = None
+        self._calibrated = True
+        stc = getattr(self, "_skytrack", None)
+        if stc is not None:
+            stc._anchor = None          # heading reference changed: re-anchor on the Sun
+        h, s = self._dr_now()
+        note = (f"{face:g}° ({dcnt.cardinal(face)}) with the pan centred. "
+                f"Aim now reads {h:.0f}° ({dcnt.cardinal(h)}), slant {s:+.0f}°.")
+        if first:
+            note += " Taken as centred and level; AUTO CAL or SUN CALIBRATE refines it."
+        self._facing_note_var.set(note)
+        self._log_ui(f"Dwarf faces {face:g}° ({dcnt.cardinal(face)}) with the pan centred — "
+                     f"aim now reads {h:.1f}°, slant {s:+.1f}°", 'info')
+
+    def _pm_sun_calibrate(self) -> None:
+        stc = getattr(self, "_skytrack", None)
+        if stc is None:
+            return
+        stc.site = self._pm_site
+        self._suncal_var.set("Looking for the Sun in the WIDE view…")
+        self._suncal_lbl.configure(fg=pt.TXT)
+
+        stc.suncal_result = None
+        stc.sun_calibrate()
 
     def _pm_sun_step(self, key: str, delta: int) -> None:
         import sky_track_panel as stp
@@ -1061,6 +1221,8 @@ class PodsMainApp(do.CombinedApp):
         """Repaint the Safety Management card from the live guard state."""
         import sky_track_panel as stp
         on = stp.SUN_GUARD_ON
+        # speed cap for GOTO / HOME / ZENITH / AUTOCAL / return (read by dcnt)
+        self._goto_vmax = stp.SUN_AUTO_VECTOR if on else 0.60
         self._sun_on_btn.configure(
             bg=(pt.GREEN if on else pt.BTNBG), fg=('black' if on else pt.TXT),
             activebackground=(pt.GREEN if on else pt.BTNBG))
@@ -1088,11 +1250,39 @@ class PodsMainApp(do.CombinedApp):
         stc = getattr(self, "_skytrack", None)
         if stc is None:
             return
+        import sky_track_panel as stp
+        res = stc.suncal_result
+        if res is not None:
+            stc.suncal_result = None
+            self._suncal_var.set(res[1])
+            self._suncal_lbl.configure(fg=(pt.GREEN if res[0] else pt.AMBER))
+            if res[0]:
+                self.rawpos_var.set("Sun-calibrated — heading is true north, slant absolute")
+        if stc.site != self._pm_site:
+            stc.site = self._pm_site
+        sp = stc.sun_now()
+        if sp is None:
+            pos = "Sun position: unknown — set the site above"
+            self._goto_vmax = stp.SUN_AUTO_VECTOR if stp.SUN_GUARD_ON else 0.60
+        else:
+            down = sp[1] < stp.SUN_BELOW_HORIZON_DEG
+            # full speed for automatic moves only when the Sun is down or the guard is off
+            self._goto_vmax = 0.60 if (down or not stp.SUN_GUARD_ON) else stp.SUN_AUTO_VECTOR
+            age = stc.anchor_age()
+            if down:
+                pos = f"Sun position: {-sp[1]:.0f}° below the horizon — nothing can be the Sun"
+            elif age is None or age > stp.SUN_ANCHOR_MAX_AGE_S:
+                pos = (f"Sun position: bearing {sp[0]:.0f}° ({dcnt.cardinal(sp[0])}), {sp[1]:.0f}° up. "
+                       "Pointing not anchored yet (needs one clear view of the Sun in WIDE)")
+            else:
+                pos = (f"Sun position: bearing {sp[0]:.0f}° ({dcnt.cardinal(sp[0])}), {sp[1]:.0f}° up. "
+                       f"Pointing anchored on the Sun {int(age // 60)} min ago")
+        if self._sun_pos_var.get() != pos:
+            self._sun_pos_var.set(pos)
         if time.monotonic() - getattr(stc, "_sun_t", -1e9) > 3.0:
             txt = "Sun now: not being checked (checked while SKY TRACK is armed)"
         elif stc.sun_seen is None and stc.sun_vetoed is not None:
-            txt = (f"Sun now: bright patch ignored (WIDE exposure "
-                   f"{stc.sun_vetoed}, the Sun reads 0)")
+            txt = f"Sun now: bright patch ignored ({stc.sun_veto_why})"
         elif stc.sun_seen is None:
             txt = "Sun now: not in the WIDE view"
         else:
@@ -1101,8 +1291,7 @@ class PodsMainApp(do.CombinedApp):
             self._sun_now_var.set(txt)
 
     # ------------------------------------------------------------------
-    # Detection card: STOP ALL, DETECT / EXPORT progress (Detect File /
-    # Detect Folder) and the activity feed.
+    # ACTIVITY card: STOP ALL and the activity feed.
     # ------------------------------------------------------------------
     def _build_activity_panel(self, parent) -> None:
         card = tk.Frame(parent, bg=pt.PANEL, highlightthickness=1,
@@ -1117,379 +1306,12 @@ class PodsMainApp(do.CombinedApp):
             padx=8, pady=2, cursor='hand2', command=self._pm_stop_all_pressed)
         self._pm_stopall_btn.pack(side='right')
 
-        self._ac_detect_status_var = tk.StringVar(value="Standby")
-        det_row = tk.Frame(card, bg=pt.PANEL); det_row.pack(fill='x', padx=10)
-        tk.Label(det_row, text="DETECT", font=pt.FSB, fg=pt.TXT, bg=pt.PANEL,
-                 width=8, anchor='w').pack(side='left')
-        self._ac_detect_status_lbl = tk.Label(
-            det_row, textvariable=self._ac_detect_status_var, font=pt.FS,
-            fg=pt.TXT, bg=pt.PANEL, anchor='e')
-        self._ac_detect_status_lbl.pack(side='left', fill='x', expand=True)
-        self._ac_detect_bar = do.CanvasProgressBar(card, height=18, fill=pt.GREEN)
-        self._ac_detect_bar.pack(fill='x', padx=10, pady=(1, 6))
-
-        self._ac_export_status_var = tk.StringVar(value="Standby")
-        export_row = tk.Frame(card, bg=pt.PANEL); export_row.pack(fill='x', padx=10)
-        tk.Label(export_row, text="EXPORT", font=pt.FSB, fg=pt.TXT, bg=pt.PANEL,
-                 width=8, anchor='w').pack(side='left')
-        self._ac_export_status_lbl = tk.Label(
-            export_row, textvariable=self._ac_export_status_var, font=pt.FS,
-            fg=pt.TXT, bg=pt.PANEL, anchor='e')
-        self._ac_export_status_lbl.pack(side='left', fill='x', expand=True)
-        self._ac_export_bar = do.CanvasProgressBar(card, height=18, fill=pt.PURPLE)
-        self._ac_export_bar.pack(fill='x', padx=10, pady=(1, 6))
-
         feed_frame = tk.Frame(card, bg=pt.PANEL)
         feed_frame.pack(fill='x', padx=10, pady=(0, 10))
         self._pm_feed_list = tk.Listbox(
             feed_frame, height=6, font=pt.FS, bg='#050810', fg=pt.TXT,
             relief='flat', bd=0, highlightthickness=0, activestyle='none')
         self._pm_feed_list.pack(fill='x')
-
-    # ------------------------------------------------------------------
-    # Zone E — Tonight card
-    # ------------------------------------------------------------------
-    def _build_tonight_card(self, parent) -> None:
-        card = tk.Frame(parent, bg=pt.PANEL, highlightthickness=1,
-                        highlightbackground=pt.CARD_BORDER)
-        card.pack(fill='x', padx=6, pady=(0, 8))
-        tk.Label(card, text="SESSION", font=pt.FM, fg=pt.CYAN, bg=pt.PANEL,
-                 anchor='w').pack(fill='x', padx=10, pady=(8, 4))
-
-        body = tk.Frame(card, bg=pt.PANEL); body.pack(fill='x', padx=10, pady=(0, 4))
-        thumb_holder = tk.Frame(body, bg=pt.THUMB_BG, width=96, height=96,
-                                highlightthickness=1, highlightbackground=pt.CARD_BORDER)
-        thumb_holder.pack(side='left', padx=(0, 10))
-        thumb_holder.pack_propagate(False)
-        self._pm_thumb_lbl = tk.Label(thumb_holder, bg=pt.THUMB_BG, text="—",
-                                      fg=pt.TXT, font=pt.FS)
-        self._pm_thumb_lbl.pack(fill='both', expand=True)
-
-        stats = tk.Frame(body, bg=pt.PANEL); stats.pack(side='left', fill='both', expand=True)
-        self._pm_stat_vars: dict[str, tk.StringVar] = {}
-        self._pm_stat_label_vars: dict[str, tk.StringVar] = {}
-        # "cycles" row's label doubles as "Files done" (current file / total)
-        # while a Detect File/Folder batch is running — see
-        # _pm_refresh_tonight_card — so its label is a StringVar too, unlike
-        # the other rows whose labels never change.
-        rows = [("cycles", "Files done"), ("clips", "Clips captured"),
-                ("cpu", "CPU %"), ("storage", "Storage used")]
-        for i, (key, label) in enumerate(rows):
-            r, c = divmod(i, 2)
-            cell = tk.Frame(stats, bg=pt.PANEL); cell.grid(
-                row=r, column=c, sticky='w', padx=(0, 14), pady=2)
-            lv = tk.StringVar(value=label)
-            tk.Label(cell, textvariable=lv, font=pt.F_CARD_LABEL, fg=pt.TXT,
-                    bg=pt.PANEL, anchor='w').pack(anchor='w')
-            self._pm_stat_label_vars[key] = lv
-            sv = tk.StringVar(value="—")
-            tk.Label(cell, textvariable=sv, font=pt.F_CARD_VALUE, fg=pt.TXTBR,
-                    bg=pt.PANEL, anchor='w').pack(anchor='w')
-            self._pm_stat_vars[key] = sv
-
-        self._pm_session_var = tk.StringVar(
-            value=f"session started {self._session_start_wall.strftime('%H:%M')}")
-        tk.Label(card, textvariable=self._pm_session_var, font=pt.FS, fg=pt.TXT,
-                 bg=pt.PANEL, anchor='w').pack(fill='x', padx=10, pady=(0, 8))
-
-    # ------------------------------------------------------------------
-    # Zone D — action dock (single row, in the right rail alongside the
-    # other cards rather than a full-width bar at the bottom of the
-    # window). Muted style — dark button face, colored text/icon instead
-    # of a solid bright fill — rather than the four saturated block colors
-    # this used before. AI LABEL CLIPS lives in Clip Vault instead of here
-    # (it's a clip-library operation).
-    # ------------------------------------------------------------------
-    def _build_action_dock(self, parent) -> None:
-        card = tk.Frame(parent, bg=pt.PANEL, highlightthickness=1,
-                        highlightbackground=pt.CARD_BORDER)
-        card.pack(fill='x', padx=6, pady=(0, 8))
-        tk.Label(card, text="ACTIONS", font=pt.FM, fg=pt.CYAN, bg=pt.PANEL,
-                 anchor='w').pack(fill='x', padx=10, pady=(8, 4))
-
-        grid = tk.Frame(card, bg=pt.PANEL)
-        grid.pack(fill='x', padx=10, pady=(0, 10))
-        grid.columnconfigure(0, weight=1, uniform="action_dock_col")
-        grid.columnconfigure(1, weight=1, uniform="action_dock_col")
-
-        def make(row, col, text, accent, cmd, enabled=True, colspan=1):
-            b = tk.Button(
-                grid, text=text, font=pt.F_ACTION_SM, wraplength=170, justify='center',
-                fg=(accent if enabled else pt.DISABLED_FG),
-                bg=(pt.BTNBG if enabled else pt.DISABLED_BG),
-                activebackground=dcnt.BTNACT, activeforeground=accent,
-                relief='flat', bd=1, highlightthickness=1, highlightbackground=pt.CARD_BORDER,
-                padx=6, pady=6, cursor=('hand2' if enabled else 'arrow'),
-                state=('normal' if enabled else 'disabled'), command=cmd)
-            b.grid(row=row, column=col, columnspan=colspan, sticky='nsew', padx=3, pady=3)
-            return b
-
-        make(0, 0, "\U0001f4c1 VIEW CLIPS", pt.CYAN, self._open_run_browser)
-        self._pm_export_btn = make(
-            0, 1, "\U0001f4e6 EXPORT ZIP", pt.CYAN, self._pm_export_zip)
-        self._pm_detect_file_btn = make(
-            1, 0, "\U0001f50d DETECT FILE", pt.CYAN, self._pm_detect_file_dialog)
-        self._pm_detect_folder_btn = make(
-            1, 1, "\U0001f4c2 DETECT FOLDER", pt.CYAN, self._pm_detect_folder_dialog)
-        make(2, 0, "☁ UPLOAD TO PROPIXEL", pt.CYAN,
-             self._pm_upload_stub, enabled=False, colspan=2)
-
-    # ------------------------------------------------------------------
-    # EXPORT ZIP FOR TRAINING (design doc Section 8)
-    # ------------------------------------------------------------------
-    def _pm_export_zip(self) -> None:
-        if self._export_running:
-            return
-        self._export_running = True
-        self._pm_export_btn.configure(text="… checking size", state='disabled')
-        threading.Thread(target=self._pm_export_estimate_worker, daemon=True).start()
-
-    def _pm_export_estimate_worker(self) -> None:
-        include_everything = load_config().get("include_everything", False)
-        plan = export_zip.estimate_export(include_everything=include_everything)
-        self.root.after(0, self._pm_export_confirm, plan)
-
-    def _pm_export_confirm(self, plan) -> None:
-        self._pm_export_btn.configure(text="\U0001f4e6 EXPORT ZIP", state='normal')
-        self._export_running = False
-        if plan.clip_count == 0:
-            messagebox.showinfo("Export ZIP for Training", "No detected clips to export yet.")
-            return
-        mb = plan.total_bytes / (1024 * 1024)
-        if mb > 1024:
-            size_txt = f"{mb/1024:.2f} GB"
-        elif mb >= 1:
-            size_txt = f"{mb:.0f} MB"
-        else:
-            size_txt = f"{plan.total_bytes/1024:.0f} KB"
-        if not messagebox.askyesno(
-                "Export ZIP for Training",
-                f"{plan.clip_count} detected clip(s), ~{size_txt}. Continue?"):
-            return
-        self._export_running = True
-        self._pm_export_btn.configure(text="… PACKAGING 0%", state='disabled')
-        self._pm_feed(f"\U0001f4e6 packaging {plan.clip_count} clip(s) for export…", raw=True)
-        threading.Thread(target=self._pm_export_build_worker, args=(plan,), daemon=True).start()
-
-    def _pm_export_build_worker(self, plan) -> None:
-        def progress(done, total, msg):
-            self.root.after(0, self._pm_export_progress, done, total)
-        try:
-            zip_path = export_zip.build_export(EXPORTS_DIR, plan=plan, progress_cb=progress)
-        except Exception as e:
-            self.root.after(0, self._pm_export_done, None, str(e))
-            return
-        self.root.after(0, self._pm_export_done, zip_path, None)
-
-    def _pm_export_progress(self, done: int, total: int) -> None:
-        pct = int(100 * done / total) if total else 0
-        self._pm_export_btn.configure(text=f"… PACKAGING {pct}%")
-
-    def _pm_export_done(self, zip_path, error: "str | None") -> None:
-        self._export_running = False
-        self._pm_export_btn.configure(text="\U0001f4e6 EXPORT ZIP", state='normal')
-        if error is not None:
-            self._pm_feed(f"❌ export failed: {error}", raw=True)
-            return
-        self._pm_feed(f"✅ export ready: {zip_path.name}", raw=True)
-        export_zip.reveal_in_folder(zip_path)
-
-    def _pm_upload_stub(self) -> None:
-        pass  # dimmed/disabled — v1.1 feature, reserves the space only
-
-    # ------------------------------------------------------------------
-    # DETECT FILE / DETECT FOLDER — manual, ad-hoc detection on video files
-    # already on disk (footage that never went through an AutoCollect
-    # mission, e.g. hand-copied from an SD card). Reuses PODS.py's own
-    # per-file pipeline (do.CombinedApp._ac_make_detect_args /
-    # pods.process_one_video — the exact same call AutoCollect's detect
-    # worker makes), the mission panel's DETECT/EXPORT bars + status
-    # readouts, and the inherited detect_viewer/_ac_show_detect_viewer /
-    # _ac_restore_wide (built by do.CombinedApp.__init__ but otherwise only
-    # ever driven by AutoCollect) to swap the WIDE pane out for a live
-    # file+OSD view for the duration of the batch — a manual batch looks
-    # and behaves like the tail end of a mission rather than a separate,
-    # one-off UI.
-    #
-    # Per-file processing goes through the inherited _ac_detect_file (with
-    # this batch's own ingest callback and stop event — see
-    # _pm_detect_one_file). What is NOT reused: _ac_detect_worker (its drain
-    # callback tears down mission state — recording, section-locking, the
-    # START/STOP button — that was never set up here) and
-    # _ac_ingest_progress (it no-ops unless _ac_active);
-    # _pm_manual_detect_worker/_pm_manual_detect_ingest stand in for those
-    # two without touching _ac_active at all.
-    # ------------------------------------------------------------------
-    def _pm_detect_guard(self) -> bool:
-        if self._pm_detect_running:
-            messagebox.showinfo("Detect", "A detection batch is already running.")
-            return False
-        if not (do.PODS_AVAILABLE and self.device is not None):
-            messagebox.showerror(
-                "Detect", "Detection engine isn't available (PODS/CUDA failed to load).")
-            return False
-        return True
-
-    def _pm_detect_file_dialog(self) -> None:
-        if not self._pm_detect_guard():
-            return
-        exts = " ".join(f"*{e}" for e in do.AC_VIDEO_EXTS)
-        path = filedialog.askopenfilename(
-            title="Select a video to detect",
-            filetypes=[("Video files", exts), ("All files", "*.*")])
-        if not path:
-            return
-        self._pm_start_manual_detect([Path(path)])
-
-    def _pm_detect_folder_dialog(self) -> None:
-        if not self._pm_detect_guard():
-            return
-        folder = filedialog.askdirectory(title="Select a folder of videos to detect")
-        if not folder:
-            return
-        files = sorted(
-            p for p in Path(folder).iterdir()
-            if p.is_file() and p.suffix.lower() in do.AC_VIDEO_EXTS)
-        if not files:
-            messagebox.showinfo("Detect Folder", "No video files found in that folder.")
-            return
-        self._pm_start_manual_detect(files)
-
-    def _pm_start_manual_detect(self, files: "list[Path]") -> None:
-        self._pm_detect_running = True
-        # Sync the interlocked buttons (START greyed, STOP ALL lit) right
-        # now instead of waiting up to 500 ms for _pm_refresh_loop's next
-        # tick — _ac_start also guards on _pm_detect_running itself, so a
-        # click that beats even this refresh is still rejected.
-        self._pm_refresh_buttons()
-        self._pm_detect_stop.clear()
-        self._pm_detect_file_idx = 0
-        self._pm_detect_file_total = len(files)
-        self._ac_clips_written = 0
-        self._ac_detect_run_dir = do.pods.make_run_folder(do.AUTOCOLLECT_DETECT_DIR)
-        self._ac_det_var.set(f"detect → {self._ac_detect_run_dir}/")
-        self._ac_set_status("detect", "Running")
-        self._ac_set_status("export", "Standby")
-        self._ac_show_detect_viewer()  # swap the WIDE pane out for the file/OSD view
-        self._pm_feed(f"\U0001f50d manual detect: {len(files)} file(s) queued", raw=True)
-        threading.Thread(
-            target=self._pm_manual_detect_worker, args=(files,), daemon=True).start()
-
-    def _pm_manual_detect_worker(self, files: "list[Path]") -> None:
-        total = len(files)
-        stopped = False
-        for i, local in enumerate(files, start=1):
-            # Also checked before starting the next file — belt-and-braces
-            # for a stop that lands in the gap between files (the mid-file
-            # case below is what actually makes this immediate).
-            if self._pm_detect_stop.is_set():
-                stopped = True
-                break
-            name = local.name
-            self.root.after(0, self._pm_manual_detect_file_started, name, i, total)
-            status, info = self._pm_detect_one_file(local)
-            self.root.after(0, self._pm_manual_detect_file_done, name, i, total, status, info)
-            if status == "stopped":
-                stopped = True
-                break
-        self.root.after(0, self._pm_manual_detect_drained, stopped)
-
-    def _pm_detect_one_file(self, local: Path):
-        """The inherited _ac_detect_file, with this batch's own progress
-        callback and stop event. pose=None deliberately: ad-hoc on-disk
-        footage has no known pointing — the file could be from last week,
-        another scope, or a session where the app never connected — so no
-        HDG/SLANT label is burned rather than fabricating one from wherever
-        the scope happens to point right now."""
-        return self._ac_detect_file(
-            local, pose=None,
-            ingest_cb=self._pm_manual_detect_ingest,
-            should_stop=self._pm_detect_stop.is_set)
-
-    def _pm_manual_detect_ingest(self, payload) -> None:
-        """Main thread: per-frame telemetry for a manual detect batch —
-        drives the same DETECT/EXPORT bars _ac_ingest_progress does, minus
-        the _ac_active guard that would otherwise drop every update."""
-        try:
-            phase = payload.get("phase", "detect")
-            frames = int(payload.get("frames", 0))
-            total = int(payload.get("total_frames", 0))
-            fps = float(payload.get("fps", 0.0))
-            active = int(payload.get("active", 0))
-            written = int(payload.get("written", 0))
-        except Exception:
-            return
-        if phase == "export":
-            self._ac_export_progress(frames, total, fps, written)
-        else:
-            self._ac_detect_progress(frames, total, fps, active, written)
-
-    def _pm_manual_detect_file_started(self, name: str, i: int, total: int) -> None:
-        self._pm_detect_file_idx = i
-        self._pm_detect_file_total = total
-        self._ac_file_start_time = time.monotonic()
-        self._ac_detect_current = name
-        self._ac_detect_bar.reset("starting …")
-        self._ac_export_bar.reset("idle")
-        self._ac_det_var.set(f"⚙ detecting {name}  ·  file {i}/{total}")
-        try:
-            self.detect_viewer.start_overlay(f"detecting {name}")
-        except Exception:
-            pass
-        self._pm_feed(f"\U0001f50d detecting {name} ({i}/{total})…", raw=True)
-
-    def _pm_manual_detect_file_done(
-            self, name: str, i: int, total: int, status: str, info) -> None:
-        if status == "ok":
-            self._pm_feed(f"✓ {name} — {info} clip(s)", raw=True)
-        elif status == "skipped":
-            self._pm_feed(f"— {name}: skipped ({info})", raw=True)
-        elif status == "stopped":
-            self._pm_feed(f"⛔ {name}: stopped mid-file", raw=True)
-        else:
-            self._pm_feed(f"⚠ {name}: {info}", raw=True)
-        self._ac_detect_current = None
-        if i < total:
-            self._ac_detect_bar.set(1.0, "done")
-            self._ac_export_bar.set(1.0, "done")
-
-    def _pm_manual_detect_drained(self, stopped: bool = False) -> None:
-        self._pm_detect_running = False
-        self._ac_detect_current = None
-        self._ac_set_status("detect", "Stopped" if stopped else "Complete")
-        self._ac_set_status("export", "Stopped" if stopped else "Complete")
-        self._ac_detect_bar.reset("stopped" if stopped else "done")
-        self._ac_export_bar.reset("stopped" if stopped else "done")
-        self._ac_det_var.set("")
-        self._ac_stats_var.set("")
-        self._ac_restore_wide()  # bring the WIDE live pane back
-        run_dir = self._ac_detect_run_dir
-        clips = gather_clips(Path(run_dir)) if run_dir and Path(run_dir).exists() else []
-        # Release the aliased AutoCollect state so the SESSION card's 500 ms
-        # refresh stops rglob-scanning the finished batch's folder forever,
-        # and remove the run folder if the batch never produced anything
-        # (make_run_folder creates it eagerly, before the first file runs —
-        # a batch stopped immediately would otherwise leave an empty folder
-        # that Clip Vault lists as a dead row).
-        self._ac_detect_run_dir = None
-        self._ac_cur_file_args = None
-        if run_dir and Path(run_dir).exists() and next(Path(run_dir).iterdir(), None) is None:
-            try:
-                Path(run_dir).rmdir()
-            except OSError:
-                pass
-        if stopped:
-            self._pm_feed(f"⛔ manual detect stopped — {len(clips)} clip(s) so far", raw=True)
-        else:
-            self._pm_feed(f"✅ manual detect complete — {len(clips)} clip(s)", raw=True)
-        if clips:
-            self._pm_ai_label_clips(clips, auto=True)
-
-    def _pm_stop_manual_detect(self, reason: str = "stopped by user") -> None:
-        if not self._pm_detect_running:
-            return
-        self._pm_detect_stop.set()
-        self._pm_feed(f"⛔ stop requested ({reason}) — stopping now", raw=True)
 
     def _pm_skytrack_disarm(self, reason: str) -> None:
         st = getattr(self, "_skytrack", None)
@@ -1507,130 +1329,13 @@ class PodsMainApp(do.CombinedApp):
 
     def _pm_stop_all_pressed(self) -> None:
         self._pm_skytrack_disarm("STOP ALL")
-        self._pm_stop_all_dispatch()
-
-    def _pm_stop_all_dispatch(self) -> None:
-        """STOP ALL: stops a running Detect File / Detect Folder batch."""
-        if self._pm_detect_running:
-            self._pm_stop_manual_detect(reason="stopped by user")
-
-    # ------------------------------------------------------------------
-    # AI LABEL CLIPS — batch labeling (design doc Section 7). No manual
-    # button here — that lives in Clip Vault (a clip-library operation, not
-    # a mission control). It used to run automatically after every AutoCollect
-    # mission; with AutoCollect removed it runs only from Clip Vault.
-    #
-    # Uses run_browser.run_classification() in-process rather than shelling
-    # out to sky_label.py's own scan/classify CLI commands: that function
-    # already implements the correct reference-model/local-data split
-    # (score against Billy's shipped model, read-only; write predictions to
-    # this installation's own local DB only) and auto-trims features to
-    # match the model's training distribution — sky_label.py's bare `scan`
-    # command does neither, since it's built for Billy's own workflow of
-    # building the reference DB, not for classifying against a shipped one.
-    # It also takes a real progress_cb, which a subprocess's captured
-    # stdout can't give without fragile line-parsing.
-    #
-    # VLM proposals (Section 7's third tier, Qwen2.5-VL-7B) are deliberately
-    # NOT wired into this automatic pipeline: sky_vlm.py's own cmd_accept()
-    # refuses to auto-apply an "unknown"/low-confidence proposal without an
-    # explicit human override by design, and loading a 7B model after every
-    # single mission would fight the "GPU belongs to detection first"
-    # principle rather than honor it. It stays reachable as its own
-    # deliberate step via sky_vlm.py's existing CLI (Sky VLM Auto-Label
-    # (CLI).bat) — a human-reviewed proposal queue, not an invisible tag.
-    # ------------------------------------------------------------------
-    def _pm_ai_label_clips(self, clips: "list[Path] | None" = None,
-                           auto: bool = False) -> None:
-        if self._ai_label_running:
-            return
-        if clips is None:
-            clips = self._pm_gather_all_clips()
-        if not clips:
-            if not auto:
-                self._pm_feed("no clips to label", raw=True)
-            return
-        self._ai_label_running = True
-        self._pm_feed(f"\U0001f916 labeling {len(clips)} clip(s)…", raw=True)
-        threading.Thread(target=self._pm_ai_label_worker, args=(clips,), daemon=True).start()
-
-    def _pm_gather_all_clips(self) -> "list[Path]":
-        cache = load_cache()
-        infos = list(discover_runs(cache, force=False))
-        save_cache(cache)
-        clips: "list[Path]" = []
-        for info in infos:
-            clips.extend(gather_clips(info.path))
-        return clips
-
-    def _pm_ai_label_worker(self, clips: "list[Path]") -> None:
-        def progress(done, total, phase):
-            self.root.after(0, self._pm_ai_label_progress, done, total)
-        try:
-            labels, status = run_classification(clips, progress_cb=progress)
-        except Exception as e:
-            self.root.after(0, self._pm_ai_label_done, False, 0, str(e))
-            return
-        newly_labeled = sum(1 for lbl in labels.values() if lbl != UNLABELED)
-        self.root.after(0, self._pm_ai_label_done, True, newly_labeled, status)
-
-    def _pm_ai_label_progress(self, done: int, total: int) -> None:
-        now = time.monotonic()
-        # Throttle the activity-feed line to about once a second — one
-        # entry per clip would flood a 500-clip session.
-        if now - self._pm_last_progress_feed > 1.0 or done == total:
-            self._pm_feed(f"\U0001f916 labeling {total} clip(s)… {done}/{total}", raw=True)
-            self._pm_last_progress_feed = now
-
-    def _pm_ai_label_done(self, ok: bool, labeled_count: int, status: str) -> None:
-        self._ai_label_running = False
-        if ok:
-            self._ai_labeled_count += labeled_count
-            self._pm_feed(f"✅ AI labeling complete — {labeled_count} tagged", raw=True)
-        else:
-            self._pm_feed(f"⚠ AI labeling couldn't run — {status}", raw=True)
+        super()._stop_all()
 
     # ==================================================================
     # Activity feed — friendly one-liners driven off the existing
     # AutoCollect status StringVars (read-only trace, no business-logic
     # changes) plus a few direct feed() calls from the buttons above.
     # ==================================================================
-    def _pm_wire_activity_feed(self) -> None:
-        watch = [
-            (self._ac_detect_status_var, "DETECT"),
-        ]
-        for var, tag in watch:
-            var.trace_add('write', lambda *_a, v=var, t=tag: self._pm_on_status(t, v.get()))
-        self._ac_step_var.trace_add(
-            'write', lambda *_a: self._pm_on_step(self._ac_step_var.get()))
-
-    _FEED_ICON = {"REC": "\U0001f534", "DOWN": "⬇", "DETECT": "\U0001f50d"}
-
-    def _pm_on_status(self, tag: str, text: str) -> None:
-        key = f"{tag}:{text}"
-        if key in self._feed_seen:
-            return
-        self._feed_seen.add(key)
-        word = text.split(" ", 1)[0]
-        if word in ("Standby",):
-            return
-        icon = self._FEED_ICON.get(tag, "•")
-        friendly = {
-            "REC": {"Running": "recording", "Complete": "recording done"},
-            "DOWN": {"Running": "downloading", "Complete": "download done"},
-            "DETECT": {"Running": "detection running", "Complete": "detection done"},
-        }.get(tag, {})
-        label = friendly.get(word, text.lower())
-        self._pm_feed(f"{icon} {label}")
-
-    def _pm_on_step(self, text: str) -> None:
-        if not text or text == "idle":
-            return
-        if text.startswith("✅"):
-            self._pm_feed(f"✅ {text[1:].strip()}")
-        elif text.startswith("⚠"):
-            self._pm_feed(f"⚠ {text[1:].strip()}")
-
     def _pm_feed(self, line: str, raw: bool = False) -> None:
         if not hasattr(self, "_pm_feed_list"):
             return                      # logged before the ACTIVITY card exists
@@ -1641,14 +1346,11 @@ class PodsMainApp(do.CombinedApp):
         self._pm_feed_list.see('end')
 
     # ==================================================================
-    # Periodic refresh: button greying,
-    # Tonight card, last-detection thumbnail, Sun-now line.
+    # Periodic refresh: Sun line in Safety Management, focus readout.
     # ==================================================================
     def _pm_refresh_loop(self) -> None:
         try:
-            self._pm_refresh_buttons()
             self._pm_sun_refresh_now()
-            self._pm_refresh_tonight_card()
             self._pm_refresh_focus_entry()
         except Exception:
             pass
@@ -1669,69 +1371,6 @@ class PodsMainApp(do.CombinedApp):
             return
         self._focus_goto_entry.delete(0, 'end')
         self._focus_goto_entry.insert(0, str(cur))
-
-    def _pm_refresh_buttons(self) -> None:
-        running = self._pm_detect_running
-        self._pm_set_btn(self._pm_stopall_btn, True, pt.RED)
-        detect_ok = not running
-        for b in (self._pm_detect_file_btn, self._pm_detect_folder_btn):
-            b.configure(
-                state=('normal' if detect_ok else 'disabled'),
-                fg=(pt.CYAN if detect_ok else pt.DISABLED_FG),
-                bg=(pt.BTNBG if detect_ok else pt.DISABLED_BG))
-
-    @staticmethod
-    def _pm_set_btn(btn: tk.Button, enabled: bool, color: str) -> None:
-        btn.configure(state=('normal' if enabled else 'disabled'),
-                     bg=color, activebackground=color)
-
-    def _pm_refresh_tonight_card(self) -> None:
-        if self._pm_detect_running:
-            # Repurposed for a manual Detect File/Folder batch: "Cycles
-            # done" becomes "Files done" — current file / total in the
-            # batch — for as long as the batch is actually running.
-            total = getattr(self, "_pm_detect_file_total", 0)
-            idx = getattr(self, "_pm_detect_file_idx", 0)
-            self._pm_stat_vars["cycles"].set(f"{idx}/{total}" if total else "—")
-        else:
-            self._pm_stat_vars["cycles"].set("—")
-        self._pm_stat_vars["clips"].set(str(getattr(self, "_ac_clips_written", 0)))
-        self._pm_stat_vars["cpu"].set(
-            f"{psutil.cpu_percent():.0f}%" if PSUTIL_AVAILABLE else "—")
-
-        run_dir = getattr(self, "_ac_detect_run_dir", None)
-        if run_dir and Path(run_dir).exists():
-            total_bytes = sum(f.stat().st_size for f in Path(run_dir).rglob("*") if f.is_file())
-            self._pm_stat_vars["storage"].set(self._pm_fmt_bytes(total_bytes))
-            self._pm_refresh_thumbnail(Path(run_dir))
-        else:
-            self._pm_stat_vars["storage"].set("—")
-
-    @staticmethod
-    def _pm_fmt_bytes(n: int) -> str:
-        if n < 1024 * 1024:
-            return f"{n / 1024:.0f} KB"
-        if n < 1024 * 1024 * 1024:
-            return f"{n / (1024 * 1024):.0f} MB"
-        return f"{n / (1024 * 1024 * 1024):.2f} GB"
-
-    def _pm_refresh_thumbnail(self, run_dir: Path) -> None:
-        clips = sorted(run_dir.rglob(_CLIP_GLOB), key=lambda p: p.stat().st_mtime)
-        if not clips:
-            return
-        newest = clips[-1]
-        if newest == self._last_thumb_path:
-            return
-        self._last_thumb_path = newest
-        cap = cv2.VideoCapture(str(newest))
-        ok, frame = cap.read()
-        cap.release()
-        if not ok:
-            return
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        img = Image.fromarray(rgb).resize((94, 94))
-        self._thumb_photo = ImageTk.PhotoImage(img)
-        self._pm_thumb_lbl.configure(image=self._thumb_photo, text="")
 
 
 def main() -> None:

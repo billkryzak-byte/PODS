@@ -1425,6 +1425,43 @@ SUN_GLARE_FRAC = 0.4
 SUN_AUREOLE_NEAR = 215.0
 SUN_AUREOLE_FAR = 222.0     # fraction of the ring around a clipped blob that must be glare
 WIDE_HFOV_DEG = 45.0     # Dwarf 3 wide lens, approximate — UNVERIFIED
+# The Sun's glare fades with distance from its clipped core. A sunlit white
+# wall is a flat plateau: the "blob" is just the part of it over the clip
+# level, and the wall around stays as white (12 Dec 2026: white siding at the
+# WIDE camera's minimum exposure was taken for the Sun). Median brightness
+# (mean of B,G,R, at 480 px width) of everything 6-15 px and 15-30 px outside
+# the blob. Real Sun, 26 WIDE frames 9 and 12 Dec 2026: at most 241 and 234.
+# Siding, 12 frames: 240-255 and 237-255.
+SUN_PLATEAU_MID = 250.0
+SUN_PLATEAU_FAR = 235.0
+
+
+# A strip narrower than the Sun's own disc (0.53 deg = 5.7 px at 480 px, so an
+# inscribed radius under 2.6 px) and many times longer than wide is trim, a
+# gutter or a distant wall edge, not the Sun (12 Dec 2026: a 5 x 40 px strip
+# of a far house). Smallest real Sun seen, peeking over a roof ridge: inscribed
+# radius 4.0 px, area 3.2 x its inscribed circle. The strip: 2.2 px and 8 x.
+SUN_SLIVER_RIN = 2.6
+SUN_SLIVER_FILL = 6.0
+
+
+def _sun_sliver(blob: np.ndarray) -> bool:
+    rin = float(cv2.distanceTransform(blob, cv2.DIST_L2, 5).max())
+    if rin <= 0:
+        return True
+    return rin < SUN_SLIVER_RIN and float(blob.sum()) / (math.pi * rin * rin) > SUN_SLIVER_FILL
+
+
+def _sun_plateau(small: np.ndarray, blob: np.ndarray) -> bool:
+    """True if the surroundings of the clipped blob do not fade (a white wall,
+    not the Sun). A band with too few pixels in the frame is not judged."""
+    lum = small.astype(np.float32).mean(axis=2)
+    dist = cv2.distanceTransform((blob == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    for lo, hi, thr in ((6, 15, SUN_PLATEAU_MID), (15, 30, SUN_PLATEAU_FAR)):
+        band = (dist > lo) & (dist <= hi)
+        if int(band.sum()) > 20 and float(np.median(lum[band])) >= thr:
+            return True
+    return False
 
 
 def _sun_aureole(small: np.ndarray, blob: np.ndarray) -> bool:
@@ -1445,7 +1482,7 @@ def _sun_aureole(small: np.ndarray, blob: np.ndarray) -> bool:
     return True
 
 
-def find_sun(frame_bgr: np.ndarray, hfov_deg: float = WIDE_HFOV_DEG):
+def find_sun(frame_bgr: np.ndarray, hfov_deg: float = WIDE_HFOV_DEG, info: "dict | None" = None):
     """Locate the Sun in a WIDE frame: the largest blob of saturated pixels.
     Returns (dx_deg, dy_deg, dist_deg) of the Sun from the frame centre
     (x right, y down, degrees, small-angle), or None if no Sun is visible."""
@@ -1492,6 +1529,8 @@ def find_sun(frame_bgr: np.ndarray, hfov_deg: float = WIDE_HFOV_DEG):
             continue
         if not _sun_aureole(small, blob):
             continue
+        if _sun_plateau(small, blob) or _sun_sliver(blob):
+            continue
         i = j
         break
     if i is None:
@@ -1500,6 +1539,9 @@ def find_sun(frame_bgr: np.ndarray, hfov_deg: float = WIDE_HFOV_DEG):
     # the centroid of an irregular glare patch sits well off the Sun.
     din = cv2.distanceTransform((_lab == i).astype(np.uint8), cv2.DIST_L2, 5)
     cy, cx = np.unravel_index(int(np.argmax(din)), din.shape)
+    if info is not None:            # size of the clipped core, for "is this unmistakable?"
+        info["area_frac"] = float(stats[i, cv2.CC_STAT_AREA]) / float(mask.size)
+        info["rin_px"] = float(din.max())
     cx, cy = float(cx), float(cy)
     dpp = hfov_deg / float(w)
     dx = (cx - w / 2.0) * dpp
