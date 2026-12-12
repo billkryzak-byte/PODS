@@ -1070,6 +1070,11 @@ class OverlayVideoPane(dcnt.VideoPane):
         # SKY TRACK Sun guard rings: (dx_deg, dy_deg, t_mono, hfov_deg, rings)
         # with rings = [(radius_deg, bgr, label)], or None.
         self.sun_marker = None
+        # WIDE only: (width_deg, height_deg, hfov_deg) of the TELE field, drawn
+        # as a rectangle at the centre; and aircraft markers
+        # (t_mono, hfov_deg, [(dx_deg, dy_deg, label, bgr)]).
+        self.tele_box = None
+        self.air_markers = None
 
     def render(self, box=None):
         # Choose display source: annotated frame when detection is live.
@@ -1120,6 +1125,25 @@ class OverlayVideoPane(dcnt.VideoPane):
                     if 10 < ly < nh:
                         cv2.putText(resized, lab, (sx - 20, ly), cv2.FONT_HERSHEY_SIMPLEX,
                                     0.4, col, 1, cv2.LINE_AA)
+            tb = self.tele_box
+            if tb is not None:
+                ppd = nw / tb[2]
+                bw, bh = max(3, int(tb[0] * ppd / 2)), max(2, int(tb[1] * ppd / 2))
+                cx, cy = nw // 2, nh // 2
+                cv2.rectangle(resized, (cx - bw, cy - bh), (cx + bw, cy + bh),
+                              (0, 230, 255), 1, cv2.LINE_AA)
+                cv2.putText(resized, "TELE", (cx - bw, cy - bh - 4),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 230, 255), 1, cv2.LINE_AA)
+            am = self.air_markers
+            if am is not None and time.monotonic() - am[0] < 3.0:
+                ppd = nw / am[1]
+                for dxd, dyd, lab, col in am[2]:
+                    ax, ay = int(nw / 2 + dxd * ppd), int(nh / 2 + dyd * ppd)
+                    if 0 <= ax < nw and 0 <= ay < nh:
+                        cv2.drawMarker(resized, (ax, ay), col, cv2.MARKER_DIAMOND, 10, 1,
+                                       cv2.LINE_AA)
+                        cv2.putText(resized, lab, (ax + 8, ay - 6), cv2.FONT_HERSHEY_SIMPLEX,
+                                    0.38, col, 1, cv2.LINE_AA)
             rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
             if box is not None and (nw != tw or nh != th):
                 canvas = np.zeros((th, tw, 3), dtype=rgb.dtype)

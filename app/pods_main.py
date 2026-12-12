@@ -553,160 +553,140 @@ class PodsMainApp(do.CombinedApp):
             self._log_ui("⚠ embedded video needs: pip install pillow", 'err')
 
     def _pm_build_advanced(self, adv) -> None:
-        """The full research-grade rail, unchanged behavior, tucked away."""
-        # Calibration — two rows (inputs, then buttons) since the 286px-wide
-        # ADVANCED drawer is narrower than dcnt's original ~300px+ rail and
-        # all five controls no longer fit comfortably on one line.
-        cal = tk.Frame(adv, bg=pt.PANEL); cal.pack(fill='x', pady=(4, 1), padx=4)
-        tk.Label(cal, text="Cal", font=pt.FS, fg=pt.TXT, bg=pt.PANEL).pack(side='left', padx=(4, 2))
-        tk.Label(cal, text="hdg", font=pt.FS, fg=pt.TXT, bg=pt.PANEL).pack(side='left')
-        tk.Entry(cal, textvariable=self.cal_hdg_var, font=pt.FS, bg=pt.BTNBG, fg=pt.TXTBR,
-                insertbackground=pt.TXTBR, width=5, relief='flat', bd=3).pack(side='left', padx=2)
-        tk.Label(cal, text="slant", font=pt.FS, fg=pt.TXT, bg=pt.PANEL).pack(side='left')
-        tk.Entry(cal, textvariable=self.cal_slant_var, font=pt.FS, bg=pt.BTNBG, fg=pt.TXTBR,
-                insertbackground=pt.TXTBR, width=5, relief='flat', bd=3).pack(side='left', padx=2)
-        cal_btns = tk.Frame(adv, bg=pt.PANEL); cal_btns.pack(fill='x', pady=(0, 2), padx=4)
-        self._btn(cal_btns, "CALIBRATE", self._pointing_calibrate, dcnt.ACCENT, side='left', padx=(4, 3))
-        self._btn(cal_btns, "AUTO CAL", self._pointing_autocal, '#0e7490', side='left', padx=2)
+        """The research-grade controls, grouped: POINTING, RECORDING,
+        TELE IMAGE, TELE EXPOSURE. Same commands as before (12 Dec 2026:
+        regrouped and aligned, nothing removed)."""
+        LW = 11                                  # label column, characters
 
-        # GOTO by coordinates
-        go = tk.Frame(adv, bg=pt.PANEL); go.pack(fill='x', pady=(1, 4), padx=4)
-        tk.Label(go, text="Go", font=pt.FS, fg=pt.TXT, bg=pt.PANEL).pack(side='left', padx=(4, 2))
-        tk.Label(go, text="hdg", font=pt.FS, fg=pt.TXT, bg=pt.PANEL).pack(side='left')
-        tk.Entry(go, textvariable=self.goto_hdg_var, font=pt.FS, bg=pt.BTNBG, fg=pt.TXTBR,
-                insertbackground=pt.TXTBR, width=5, relief='flat', bd=3).pack(side='left', padx=2)
-        tk.Label(go, text="slant", font=pt.FS, fg=pt.TXT, bg=pt.PANEL).pack(side='left')
-        tk.Entry(go, textvariable=self.goto_slant_var, font=pt.FS, bg=pt.BTNBG, fg=pt.TXTBR,
-                insertbackground=pt.TXTBR, width=5, relief='flat', bd=3).pack(side='left', padx=2)
-        self._btn(go, "GOTO", self._pointing_goto, '#065f46', side='left', padx=3)
+        def sec(title):
+            tk.Frame(adv, bg=pt.CARD_BORDER, height=1).pack(fill='x', padx=6, pady=(8, 0))
+            tk.Label(adv, text=title, font=pt.FSB, fg=pt.CYAN, bg=pt.PANEL,
+                     anchor='w').pack(fill='x', padx=8, pady=(3, 2))
+            body = tk.Frame(adv, bg=pt.PANEL)
+            body.pack(fill='x', padx=8)
+            return body
 
-        # Compass + heading/slant readout (still updated every _dr_tick(),
-        # just not surfaced outside this drawer).
-        ptop = tk.Frame(adv, bg=pt.PANEL); ptop.pack(fill='x', pady=2, padx=4)
+        def row(body, label):
+            r = tk.Frame(body, bg=pt.PANEL); r.pack(fill='x', pady=2)
+            tk.Label(r, text=label, font=pt.FS, fg=pt.TXT, bg=pt.PANEL, width=LW,
+                     anchor='w').pack(side='left')
+            return r
+
+        def field(r, var, caption="", on_enter=None, width=5):
+            if caption:
+                tk.Label(r, text=caption, font=pt.FS, fg='#64748b', bg=pt.PANEL, width=5,
+                         anchor='e').pack(side='left', padx=(0, 2))
+            e = tk.Entry(r, textvariable=var, font=pt.FS, width=width, justify='center',
+                         bg=pt.BTNBG, fg=pt.TXTBR, insertbackground=pt.TXTBR,
+                         relief='flat', bd=3)
+            e.pack(side='left', padx=(0, 6))
+            if on_enter is not None:
+                e.bind('<Return>', lambda _e: on_enter())
+            return e
+
+        def hint(body, text):
+            tk.Label(body, text=text, font=pt.FS, fg='#475569', bg=pt.PANEL, anchor='w',
+                     wraplength=262, justify='left').pack(fill='x', pady=(0, 2))
+
+        # ── POINTING ──
+        b = sec("POINTING")
+        ptop = tk.Frame(b, bg=pt.PANEL); ptop.pack(fill='x', pady=(0, 2))
         self._compass = dcnt.CompassWidget(ptop)
-        self._compass.pack(side='left', padx=(4, 6), pady=2)
+        self._compass.pack(side='left', padx=(0, 8))
         readout = tk.Frame(ptop, bg=pt.PANEL); readout.pack(side='left', fill='x', expand=True)
-        for lbl, var, col in [("HEADING (mag)", self.heading_var, dcnt.ACLT),
-                              ("SLANT (off horiz)", self.slant_var, pt.GREEN)]:
-            cell = tk.Frame(readout, bg=pt.PANEL); cell.pack(fill='x', anchor='w', pady=1)
-            tk.Label(cell, text=lbl, font=pt.FS, fg=pt.TXT, bg=pt.PANEL, anchor='w').pack(fill='x')
-            tk.Label(cell, textvariable=var, font=('Consolas', 13, 'bold'),
-                    fg=col, bg=pt.PANEL, anchor='w').pack(fill='x')
-        tk.Label(readout, textvariable=self.rawpos_var, font=pt.FS, fg='#475569',
-                bg=pt.PANEL, anchor='w').pack(fill='x', pady=(2, 0))
+        for lbl, var, col in [("HEADING", self.heading_var, dcnt.ACLT),
+                              ("SLANT (above horizon)", self.slant_var, pt.GREEN)]:
+            tk.Label(readout, text=lbl, font=pt.FS, fg=pt.TXT, bg=pt.PANEL, anchor='w').pack(fill='x')
+            tk.Label(readout, textvariable=var, font=('Consolas', 13, 'bold'),
+                     fg=col, bg=pt.PANEL, anchor='w').pack(fill='x')
+        tk.Label(b, textvariable=self.rawpos_var, font=pt.FS, fg='#475569', bg=pt.PANEL,
+                 anchor='w', wraplength=262, justify='left').pack(fill='x', pady=(0, 2))
+        r = row(b, "Aim is at")
+        field(r, self.cal_hdg_var, "hdg", self._pointing_calibrate)
+        field(r, self.cal_slant_var, "slant", self._pointing_calibrate)
+        self._btn(r, "CALIBRATE", self._pointing_calibrate, dcnt.ACCENT, side='left', padx=0)
+        r = row(b, "Go to")
+        field(r, self.goto_hdg_var, "hdg", self._pointing_goto)
+        field(r, self.goto_slant_var, "slant", self._pointing_goto)
+        self._btn(r, "GOTO", self._pointing_goto, '#065f46', side='left', padx=0)
+        r = row(b, "Hard stops")
+        self._btn(r, "AUTO CAL", self._pointing_autocal, '#0e7490', side='left', padx=0)
+        tk.Label(r, text="drives to both end stops", font=pt.FS, fg='#475569',
+                 bg=pt.PANEL).pack(side='left', padx=6)
 
-        # Camera (record-to-SD + ISP) — a second REC control also exists in
-        # the ADVANCED drawer of the right-hand panel (do.CombinedApp's own
-        # _build_capture_block); this one is dcnt's original, kept so
-        # self._rec_btn still exists for anything that references it.
-        cam = tk.Frame(adv, bg=pt.PANEL); cam.pack(fill='x', pady=(4, 2), padx=4)
-        capr = tk.Frame(cam, bg=pt.PANEL); capr.pack(fill='x', pady=2)
+        # ── RECORDING ── (self._rec_btn is dcnt's own; other code updates it)
+        b = sec("RECORDING")
+        capr = tk.Frame(b, bg=pt.PANEL); capr.pack(fill='x', pady=2)
         recf, self._rec_btn = self._sq_btn(capr, "●\nREC", self._toggle_record, '#7f1d1d')
-        recf.pack(side='left', padx=(4, 4))
-        tk.Label(capr, text="record → Dwarf 3 SD", font=pt.FS, fg='#475569',
-                bg=pt.PANEL).pack(side='left', padx=6)
-        iq = tk.Frame(cam, bg=pt.PANEL); iq.pack(fill='x', pady=2)
-        # TELE contrast + saturation, -100..+100 (0 = Dwarf default), sent via
-        # the camera-params command, saved to config.json and re-applied after
-        # every connect. One SET applies both.
+        recf.pack(side='left')
+        tk.Label(capr, text="TELE video to the Dwarf's SD card", font=pt.FS, fg='#475569',
+                 bg=pt.PANEL).pack(side='left', padx=8)
+
+        # ── TELE IMAGE ── contrast/saturation (-100..+100), white balance in
+        # Kelvin for TELE and WIDE, and the TELE filter. All saved to
+        # config.json and re-applied after every connect.
+        b = sec("IMAGE")
         self._pm_con_var = tk.StringVar(value=str(self._pm_image_val("tele_contrast")))
         self._pm_sat_var = tk.StringVar(value=str(self._pm_image_val("tele_saturation")))
-        tk.Label(iq, text="Image", font=pt.FS, fg=pt.TXT, bg=pt.PANEL).grid(
-            row=0, column=0, padx=(4, 2), sticky='e')
-        imr = tk.Frame(iq, bg=pt.PANEL)
-        imr.grid(row=0, column=1, padx=2, pady=1, sticky='w')
-        for lbl, var in (("CON", self._pm_con_var), ("SAT", self._pm_sat_var)):
-            tk.Label(imr, text=lbl, font=pt.FS, fg=pt.TXT, bg=pt.PANEL).pack(side='left', padx=(0, 2))
-            im_e = tk.Entry(imr, textvariable=var, font=pt.FS, width=5,
-                            justify='center', bg=pt.BTNBG, fg=pt.TXTBR,
-                            insertbackground=pt.TXTBR, relief='flat', bd=2)
-            im_e.pack(side='left', padx=(0, 6))
-            im_e.bind('<Return>', lambda e: self._pm_apply_image(save=True))
-        self._btn(iq, "SET", lambda: self._pm_apply_image(save=True), dcnt.ACCENT,
-                  side=None).grid(row=0, column=2, padx=2)
-        # Manual white balance in Kelvin for TELE + WIDE (saved to config.json
-        # and re-applied after every connect). Replaces dcnt's fixed
-        # "WB 5000K" checkbox.
-        tk.Label(iq, text="WB K", font=pt.FS, fg=pt.TXT, bg=pt.PANEL).grid(
-            row=1, column=0, padx=(4, 2), sticky='e')
-        wbr = tk.Frame(iq, bg=pt.PANEL)
-        wbr.grid(row=1, column=1, padx=2, pady=1, sticky='w')
+        apply_image = lambda: self._pm_apply_image(save=True)
+        r = row(b, "TELE look")
+        field(r, self._pm_con_var, "con", apply_image)
+        field(r, self._pm_sat_var, "sat", apply_image)
+        self._btn(r, "SET", apply_image, dcnt.ACCENT, side='left', padx=0)
         self._pm_wb_var = tk.StringVar(value=str(self._pm_wb_kelvin("wb_kelvin")))
         self._pm_wb_wide_var = tk.StringVar(value=str(self._pm_wb_kelvin("wb_kelvin_wide")))
-        for lbl, var in (("TELE", self._pm_wb_var), ("WIDE", self._pm_wb_wide_var)):
-            tk.Label(wbr, text=lbl, font=pt.FS, fg=pt.TXT, bg=pt.PANEL).pack(side='left', padx=(0, 2))
-            wb_e = tk.Entry(wbr, textvariable=var, font=pt.FS, width=5,
-                            justify='center', bg=pt.BTNBG, fg=pt.TXTBR,
-                            insertbackground=pt.TXTBR, relief='flat', bd=2)
-            wb_e.pack(side='left', padx=(0, 6))
-            wb_e.bind('<Return>', lambda e: self._pm_apply_wb_entry())
-        self._btn(iq, "SET", self._pm_apply_wb_entry, dcnt.ACCENT, side=None).grid(row=1, column=2, padx=2)
-        # TELE filter: VIS (IR-cut) / ASTRO (IR pass). Saved to config.json and
-        # re-applied after every connect, so a Dwarf power cycle can't undo it.
-        tk.Label(iq, text="Filter", font=pt.FS, fg=pt.TXT, bg=pt.PANEL).grid(
-            row=2, column=0, padx=(4, 2), sticky='e')
-        flr = tk.Frame(iq, bg=pt.PANEL)
-        flr.grid(row=2, column=1, columnspan=2, padx=2, pady=1, sticky='w')
-        self._btn(flr, "VIS", lambda: self._pm_set_filter(dcnt.IRCUT_CUT), dcnt.ACCENT, side='left')
-        self._btn(flr, "ASTRO", lambda: self._pm_set_filter(dcnt.IRCUT_PASS), dcnt.ACCENT, side='left')
-        self._btn(flr, "?", lambda: self._send(dcnt.cmd_get_ircut(), "→ GET_IRCUT (TELE)"),
-                  dcnt.ACCENT, side='left')
-        self._pm_filter_lbl = tk.Label(flr, text=self._pm_filter_name(), font=pt.FS,
+        r = row(b, "White bal")
+        field(r, self._pm_wb_var, "tele", self._pm_apply_wb_entry)
+        field(r, self._pm_wb_wide_var, "wide", self._pm_apply_wb_entry)
+        self._btn(r, "SET", self._pm_apply_wb_entry, dcnt.ACCENT, side='left', padx=0)
+        hint(b, "con / sat: -100 to +100, 0 = Dwarf default.  White balance in Kelvin.")
+        r = row(b, "TELE filter")
+        self._btn(r, "VIS", lambda: self._pm_set_filter(dcnt.IRCUT_CUT), dcnt.ACCENT,
+                  side='left', padx=(0, 3))
+        self._btn(r, "ASTRO", lambda: self._pm_set_filter(dcnt.IRCUT_PASS), dcnt.ACCENT,
+                  side='left', padx=3)
+        self._btn(r, "?", lambda: self._send(dcnt.cmd_get_ircut(), "→ GET_IRCUT (TELE)"),
+                  dcnt.ACCENT, side='left', padx=3)
+        self._pm_filter_lbl = tk.Label(r, text=self._pm_filter_name(), font=pt.FS,
                                        fg=pt.TXT, bg=pt.PANEL)
-        self._pm_filter_lbl.pack(side='left', padx=4)
+        self._pm_filter_lbl.pack(side='left', padx=6)
 
-        # ── Exposure + Gain ──
-        # These are the two the device demonstrably acts on (the reference
-        # client drives both, and VALID_PAIRS documents the device echoing
-        # them back via CMD_NOTIFY_TELE_SET_PARAM). They can't reuse the
-        # Contrast row's plain numeric Scale: the device's own indices are
-        # sparse and meaningless to read (exposure steps by 3, gain jumps
-        # 3->6), so each slider runs over TABLE POSITIONS and shows the
-        # human label — "1/500s", "150" — while _set_exposure/_set_gain map
-        # the position back through the table on the way out.
-        # Verified 8 Dec 2026: the TELE SET_EXP_MODE/SET_EXP/SET_GAIN commands
-        # work on this firmware and survive a recording start/stop. Manual
-        # exposure also freezes gain; AUTO (exp mode 0) returns both to auto.
+        # ── TELE EXPOSURE ── exposure runs over the device's table positions
+        # and shows the human label ("1/500s"). Verified 8 Dec 2026: manual
+        # exposure also freezes gain; AUTO returns both to automatic.
+        b = sec("TELE EXPOSURE")
         self._pm_index_slider(
-            cam, "Exposure", self.exp_idx_var, dcnt.EXP_LABELS, self._set_exposure)
-        gr = tk.Frame(cam, bg=pt.PANEL); gr.pack(fill='x', pady=1)
-        tk.Label(gr, text="Gain", font=pt.FS, fg=pt.TXT, bg=pt.PANEL,
-                width=9, anchor='e').pack(side='left', padx=(4, 2))
+            b, "Exposure", self.exp_idx_var, dcnt.EXP_LABELS, self._set_exposure, lw=LW)
+        r = row(b, "Gain")
         self._pm_gain_var = tk.StringVar(value="")
-        g_e = tk.Entry(gr, textvariable=self._pm_gain_var, font=pt.FS, width=5,
-                       justify='center', bg=pt.BTNBG, fg=pt.TXTBR,
-                       insertbackground=pt.TXTBR, relief='flat', bd=2)
-        g_e.pack(side='left', padx=2)
-        g_e.bind('<Return>', lambda e: self._pm_set_gain())
-        tk.Label(gr, text="0-240", font=pt.FS, fg='#475569', bg=pt.PANEL).pack(side='left', padx=2)
-        self._btn(gr, "SET", self._pm_set_gain, dcnt.ACCENT, side='left', padx=2)
-        self._btn(gr, "AUTO", self._pm_auto_exposure, dcnt.ACCENT, side='left', padx=2)
-        self._pm_expgain_lbl = tk.Label(cam, text="camera: waiting for Dwarf", font=pt.FS,
+        field(r, self._pm_gain_var, "", self._pm_set_gain)
+        tk.Label(r, text="0-240", font=pt.FS, fg='#475569', bg=pt.PANEL).pack(side='left', padx=(0, 6))
+        self._btn(r, "SET", self._pm_set_gain, dcnt.ACCENT, side='left', padx=(0, 3))
+        self._btn(r, "AUTO", self._pm_auto_exposure, dcnt.ACCENT, side='left', padx=3)
+        self._pm_expgain_lbl = tk.Label(b, text="camera: waiting for Dwarf", font=pt.FS,
                                         fg='#475569', bg=pt.PANEL, anchor='w')
-        self._pm_expgain_lbl.pack(fill='x', padx=(8, 4))
+        self._pm_expgain_lbl.pack(fill='x', pady=(0, 6))
         self._pm_expgain = {"exp": None, "gain": None}
 
-    def _pm_index_slider(self, parent, name, var, labels, on_set) -> None:
+    def _pm_index_slider(self, parent, name, var, labels, on_set, lw: int = 9) -> None:
         """A slider over positions in a device lookup table, showing the
-        human label for the selected position rather than the raw index.
-        Used by Exposure and Gain, whose device indices are sparse and not
-        meaningful to read off a scale."""
-        row = tk.Frame(parent, bg=pt.PANEL); row.pack(fill='x', pady=1)
+        human label for the selected position rather than the raw index."""
+        row = tk.Frame(parent, bg=pt.PANEL); row.pack(fill='x', pady=2)
         tk.Label(row, text=name, font=pt.FS, fg=pt.TXT, bg=pt.PANEL,
-                width=9, anchor='e').pack(side='left', padx=(4, 2))
+                width=lw, anchor='w').pack(side='left')
         val_lbl = tk.Label(row, text=labels[var.get()], font=pt.FSB, fg=dcnt.YELLOW,
-                          bg=pt.PANEL, width=8, anchor='w')
+                          bg=pt.PANEL, width=7, anchor='w')
         tk.Scale(row, from_=0, to=len(labels) - 1, orient='horizontal',
-                variable=var, showvalue=False, length=150,
+                variable=var, showvalue=False, length=110,
                 bg=pt.PANEL, fg=pt.TXT, troughcolor='#050810',
                 highlightthickness=0, bd=0, sliderrelief='flat',
-                activebackground=dcnt.ACLT).pack(side='left', padx=2)
-        val_lbl.pack(side='left', padx=(4, 2))
+                activebackground=dcnt.ACLT).pack(side='left', padx=(0, 4))
+        val_lbl.pack(side='left')
         # trace rather than the Scale's own command= so the readout also
         # tracks programmatic changes to the var, not just mouse drags.
         var.trace_add('write',
                      lambda *_a: val_lbl.configure(text=labels[max(0, min(len(labels) - 1, var.get()))]))
-        self._btn(row, "SET", on_set, dcnt.ACCENT, side='left', padx=2)
+        self._btn(row, "SET", on_set, dcnt.ACCENT, side='left', padx=0)
 
     # ------------------------------------------------------------------
     # Nudge callbacks — deliberately work during an active AutoCollect
@@ -873,6 +853,18 @@ class PodsMainApp(do.CombinedApp):
         import sky_track_panel
         self._skytrack = sky_track_panel.SkyTrackController(self)
         self._skytrack.build_card(body)
+        # AIRCRAFT: live ADS-B list and the aircraft tracking mode.
+        import aircraft_panel
+        self._aircraft = aircraft_panel.AircraftController(self, self._skytrack)
+        acfg = load_config()
+        self._aircraft.feed_on = bool(acfg.get("adsb_on", True))
+        try:
+            self._aircraft.min_el = float(acfg.get("adsb_min_el", aircraft_panel.MIN_EL_DEG))
+            self._aircraft.max_km = float(acfg.get("adsb_max_km", aircraft_panel.MAX_RANGE_KM))
+        except (TypeError, ValueError):
+            pass
+        self._aircraft.site = getattr(self, "_pm_site", None)
+        self._aircraft.build_card(body)
         self._build_activity_panel(body)
 
         # do.CombinedApp._build_download_analyze_block does double duty: as
@@ -1085,11 +1077,9 @@ class PodsMainApp(do.CombinedApp):
         self._suncal_lbl = tk.Label(card, textvariable=self._suncal_var, font=pt.FS,
                                     fg=pt.TXT, bg=pt.PANEL, anchor='w', wraplength=430,
                                     justify='left')
-        self._suncal_lbl.pack(fill='x', padx=10)
+        # status lines below are kept as variables but not shown (12 Dec 2026)
         self._sun_pos_var = tk.StringVar(value="")
-        tk.Label(card, textvariable=self._sun_pos_var, font=pt.FS, fg=pt.TXT,
-                 bg=pt.PANEL, anchor='w', wraplength=430, justify='left').pack(
-            fill='x', padx=10, pady=(2, 0))
+        tk.Frame(card, bg=pt.PANEL, height=8).pack(fill='x')
         self._pm_site = None
         try:
             if cfg.get("site_lat") is not None and cfg.get("site_lon") is not None:
@@ -1101,10 +1091,7 @@ class PodsMainApp(do.CombinedApp):
         self._sun_note_lbl = tk.Label(
             card, textvariable=self._sun_note_var, font=pt.FS, fg=pt.TXT,
             bg=pt.PANEL, anchor='w', wraplength=430, justify='left')
-        self._sun_note_lbl.pack(fill='x', padx=10, pady=(4, 0))
         self._sun_now_var = tk.StringVar(value="")
-        tk.Label(card, textvariable=self._sun_now_var, font=pt.FS, fg=pt.TXT,
-                 bg=pt.PANEL, anchor='w').pack(fill='x', padx=10, pady=(0, 8))
         self._pm_sun_refresh()
 
     def _pm_set_site(self) -> None:
@@ -1186,6 +1173,7 @@ class PodsMainApp(do.CombinedApp):
         err = stp.set_sun_limits(trial["stop"], trial["keepout"], trial["safe"])
         if err:
             self._sun_note_var.set(f"Not changed: {err}")
+            self._log_ui(f"Sun Safe Settings not changed: {err}", 'err')
             self._sun_note_lbl.configure(fg=pt.AMBER)
             return
         self._sun_vals = trial
@@ -1255,11 +1243,16 @@ class PodsMainApp(do.CombinedApp):
         if res is not None:
             stc.suncal_result = None
             self._suncal_var.set(res[1])
+            if not res[0]:
+                self._log_ui(f"SUN CALIBRATE: {res[1]}", 'err')
             self._suncal_lbl.configure(fg=(pt.GREEN if res[0] else pt.AMBER))
             if res[0]:
                 self.rawpos_var.set("Sun-calibrated — heading is true north, slant absolute")
         if stc.site != self._pm_site:
             stc.site = self._pm_site
+        acc = getattr(self, "_aircraft", None)
+        if acc is not None and acc.site != self._pm_site:
+            acc.site = self._pm_site
         sp = stc.sun_now()
         if sp is None:
             pos = "Sun position: unknown — set the site above"
@@ -1313,7 +1306,20 @@ class PodsMainApp(do.CombinedApp):
             relief='flat', bd=0, highlightthickness=0, activestyle='none')
         self._pm_feed_list.pack(fill='x')
 
+    def _pm_aircraft_save(self) -> None:
+        ac = getattr(self, "_aircraft", None)
+        if ac is None:
+            return
+        cfg = load_config()
+        cfg["adsb_on"] = bool(ac.feed_on)
+        cfg["adsb_min_el"] = ac.min_el
+        cfg["adsb_max_km"] = ac.max_km
+        save_config(cfg)
+
     def _pm_skytrack_disarm(self, reason: str) -> None:
+        ac = getattr(self, "_aircraft", None)
+        if ac is not None and ac.active:
+            ac.stop(reason)
         st = getattr(self, "_skytrack", None)
         if st is None:
             return

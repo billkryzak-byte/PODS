@@ -133,6 +133,7 @@ def exposure_rules_out_sun(exp, mode, age_s: float, since_drop_s: float) -> bool
 SUN_ANCHOR_RIN_PX = 25.0     # inscribed radius of the clipped core, at 480 px
 SUN_ANCHOR_AREA = 0.01       # ...and its share of the frame
 SUN_ANCHOR_MAX_AGE_S = 3 * 3600.0
+SUN_ANCHOR_STILL_S = 1.0     # mount must have stood still this long before a fix
 SUN_POINTING_TOL_DEG = 20.0  # patch further than this from the Sun's position = not the Sun
 SUN_BELOW_HORIZON_DEG = -3.0 # Sun lower than this: nothing in view can be the Sun
 SUN_PATH_CLEAR_DEG = 14.0    # planned moves stay this far from the Sun's position
@@ -197,6 +198,7 @@ class SkyTrackController:
         self._anchor = None           # (az_off, alt_off, monotonic t): true aim = dead reckoning + this
         self.sun_veto_why = ""
         self._sighting = None         # last unmistakable Sun: (dx, dy, monotonic t)
+        self._moved_t = -1e9          # when the mount was last seen moving
         self._suncal_busy = False
         self.suncal_result = None
         self._auto_active = False     # an automatic move is running
@@ -220,6 +222,10 @@ class SkyTrackController:
         # mount has settled. Set from the GUI / gamepad thread.
         self._paused = False
         self._manual_active = False
+        # Aircraft mode (aircraft_panel.py) sets this False: after a track
+        # ends, stay put and re-arm instead of returning to the watch spot.
+        self.return_after_track = True
+        self.on_manual_slew = None    # called (no args) when the operator slews
         self._escaping = False
         self._manual_t = 0.0
 
@@ -326,6 +332,8 @@ class SkyTrackController:
                "RETURN": pt.AMBER, "CALIBRATING": pt.AMBER, "PAUSED": pt.AMBER, "SUN": pt.AMBER}.get(s["state"].split()[0], pt.TXT)
         self._state_lbl.configure(fg=col)
         wp = getattr(app, "wide_pane", None)        # Sun rings on WIDE, armed or not
+        if wp is not None and hasattr(wp, "tele_box") and wp.tele_box is None:
+            wp.tele_box = (st.TELE_HFOV_DEG, st.TELE_HFOV_DEG * 9.0 / 16.0, st.WIDE_HFOV_DEG)
         if wp is not None and self._wide_hooked is not wp:
             self._hook_wide(wp)
         if (self.armed and self._paused and not self._manual_active
@@ -606,6 +614,14 @@ class SkyTrackController:
         unmistakable = (exp_min and salt > 0.0
                         and info.get("rin_px", 0.0) >= SUN_ANCHOR_RIN_PX
                         and info.get("area_frac", 0.0) >= SUN_ANCHOR_AREA)
+        # The WIDE picture is ~0.45 s old: while the mount moves, the Sun's place
+        # in it belongs to an earlier aim (12 Dec 2026: the anchor jumped by up
+        # to 8 deg during joystick nudges). Anchor only once it has stood still.
+        if getattr(self.app, "_mv_active", False):
+            self._moved_t = now
+        still = now - self._moved_t > SUN_ANCHOR_STILL_S
+        if unmistakable and not still:
+            return sun                    # certainly the Sun; just not a fix
         if unmistakable:
             self._sighting = (dx, dy, now)
             aaz, aalt = sun_ephem.aim_from_sighting(saz, salt, dx, dy)
@@ -1054,6 +1070,11 @@ class SkyTrackController:
         """Operator slew started (active) or ended. Safe from any thread."""
         self._manual_active = active
         self._manual_t = time.monotonic()
+        if active and self.on_manual_slew is not None:
+            try:
+                self.on_manual_slew()
+            except Exception:
+                pass
         if active and self.armed and not self._paused:
             self._paused = True                      # stop processing at once
             self.app.root.after(0, self._pause_for_slew)
@@ -1107,7 +1128,8 @@ class SkyTrackController:
         self._log(f"T{res.track_id:03d} {reason} after {res.frames_tracked} frames")
         self._close_clip()
         self.app.root.after(0, self._stop_dwarf_rec)
-        if self.engine.move_tracking and self._watch_mech is not None and self._connected():
+        if (self.engine.move_tracking and self._watch_mech is not None and self._connected()
+                and self.return_after_track):
             self._returning = True
             self._set_status(state="RETURN", line2=f"{reason} — returning to watch spot", line3="")
             threading.Thread(target=self._return_and_rearm, daemon=True).start()

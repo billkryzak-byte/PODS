@@ -99,6 +99,19 @@ Dwarf points at with its pan centred, so it does not have to face north; it is
 remembered and AUTO CAL uses it. PODS starts AUTO CAL after each connect,
 and SKY TRACK will not arm with Move mount until pointing is calibrated.
 
+**AIRCRAFT** (right rail) lists aircraft over the site from ADS-B and has an
+aircraft tracking mode. Positions come from adsb.lol; the request is made with
+the site rounded to 0.1 deg (about 10 km), every 3 s while the list is on, and
+bearing, height above the horizon and range are worked out locally
+(`engine/adsb.py`). **TRACK AIRCRAFT** picks the highest eligible aircraft,
+slews ahead of it on a Sun-safe path, records, and lets SKY TRACK lock on when
+it flies into the TELE field; then it goes to the next one. Aircraft within
+20 deg of the Sun are never chosen. Whether the aircraft shows up in the
+2.9 deg TELE field depends on pointing accuracy (dead reckoning, a few
+degrees), so SUN CALIBRATE first and expect misses. Aircraft in the WIDE field
+are labelled on it, and a yellow rectangle on WIDE marks the TELE field
+(drawn at the WIDE centre; the offset between the two lenses is not measured).
+
 If the WIDE feed is lost, PODS stops rather than moves. Each time the guard
 acts, it saves the WIDE frame it acted on to `app/TrackRuns/sun_guard/`.
 Ring sizes assume a 45° WIDE field of view, which has not been verified.
